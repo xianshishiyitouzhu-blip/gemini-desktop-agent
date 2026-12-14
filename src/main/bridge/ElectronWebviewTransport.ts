@@ -428,10 +428,11 @@ export class ElectronWebviewTransport implements IGeminiTransport {
    * Never reload, allocate a view, open a menu or resume a message. A manual check,
    * navigation, lease, removal, cooldown or shutdown supersedes this observation. */
   private observeLateLogin(slot: ManagedSlot, url: string, attempt = 0): void {
-    // Only a verified badge on a still-loading shell earns two extra
-    // observations. Don't prolong checks on a page with no login evidence.
-    if (attempt >= 7 && this.pool.getAccount(slot.accountId)?.webPending !== 'controls') return
-    const delay = [1_000, 2_500, 5_000, 10_000, 16_000, 24_000, 30_000, 30_000, 30_000][attempt]
+    // One final passive reading covers a two-minute cold start. No positive
+    // badge means no promotion; a definite sign-out cancels this immediately.
+    const controls = this.pool.getAccount(slot.accountId)?.webPending === 'controls'
+    if (attempt >= 8 && !controls) return
+    const delay = [1_000, 2_500, 5_000, 10_000, 16_000, 24_000, 30_000, controls ? 30_000 : 45_000, 30_000][attempt]
     const wc = slot.view?.webContents
     if (!wc || delay === undefined) return
     const current = (): boolean => {

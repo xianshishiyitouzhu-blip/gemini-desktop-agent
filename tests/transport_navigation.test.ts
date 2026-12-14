@@ -907,6 +907,31 @@ describe('Gemini web transport: page loads and probes that overlap', () => {
     }
   )
 
+  it('can recognize a verified badge after a two-minute cold start without opening the drawer', async () => {
+    vi.useFakeTimers()
+    const { bridge, internals, add, fresh } = draftPool()
+    const slot = add('very-slow-home', false)
+    const startedAt = Date.now()
+    const actions: string[] = []
+    internals.sendPreloadCommand = async (_, req) => {
+      actions.push(req.action)
+      return { ok: true, auth: {
+        url: slot.view.webContents.getURL(), hasComposer: true, signedOut: false,
+        authenticated: Date.now() - startedAt >= 120000
+      } }
+    }
+    try {
+      expect((await bridge.transport.checkAccountAuth(slot.accountId)).authenticated).toBe(false)
+      await vi.advanceTimersByTimeAsync(119999)
+      expect(bridge.accountPool.getAccount(slot.accountId)?.webPending).toBe('login')
+      await vi.advanceTimersByTimeAsync(30000)
+      expect(bridge.accountPool.getAccount(slot.accountId)?.status).toBe('ready')
+      expect(fresh).not.toHaveBeenCalled()
+      expect([...new Set(actions)]).toEqual(['probe_auth'])
+      expect(actions.length).toBeLessThanOrEqual(11)
+    } finally { bridge.dispose(); vi.useRealTimers() }
+  })
+
   it('keeps an explicit signed-out reading even if an older idle check finishes late', async () => {
     vi.useFakeTimers()
     const { bridge, internals, add } = draftPool()
