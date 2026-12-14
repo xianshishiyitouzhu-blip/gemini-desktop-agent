@@ -60,8 +60,10 @@ export class GoalContinuity {
   private readonly recent = new Set<EditStamp>()
   private readonly protectedEdits: Set<EditStamp>
 
-  constructor(public eligible: boolean, restored: EditStamp[] = []) {
+  constructor(public eligible: boolean, restored: EditStamp[] = [], tested = false) {
     this.protectedEdits = new Set(restored)
+    this.tested = tested
+    this.checkProtected = tested
   }
 
   remember(root: string, calls: ParsedToolInvocation[], results: { callId: string; ok: boolean }[]): void {

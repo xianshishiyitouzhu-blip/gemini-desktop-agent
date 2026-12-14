@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, readFile, realpath } from 'node:fs/promises'
+import type { CompletionRequest } from './completion'
 import { relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -59,6 +61,7 @@ interface Ledger {
   browserCheck?: RunBrowserCheck
   browserScope?: string
   formFilled?: boolean
+  missingEvidence?: string
 }
 
 function newBrowserCheck(required: RunBrowserCheck['required']): RunBrowserCheck {
@@ -149,6 +152,8 @@ function commandKey(command: string, cwd = ''): string {
   // Ignore only display flags for default unittest discovery. Never fold an
   // explicit test name, directory, pattern, -k filter or different interpreter.
   const cmd = command.trim()
+    .replace(/^node\.exe\s+/i, 'node ')
+    .replace(/^(npm|pnpm|yarn|bun)\.cmd\s+/i, '$1 ')
     .replace(/^(npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test$/i, '$1 test')
     .replace(/^python\s+-m\s+unittest(?:\s+discover)?(?:\s+(?:-v|-q|--verbose|--quiet))?$/, 'python -m unittest discover')
   return JSON.stringify([process.platform === 'win32' ? cwd.toLowerCase() : cwd, cmd])
@@ -278,7 +283,6 @@ export class RunReporter {
     if (!info.files.every(f => typeof f?.filePath === 'string' && isPathInside(f.filePath, root) &&
         toDisplayPath(relative(root, f.filePath)) === f.displayPath)) return
     const edited = new Set(changedPaths(info.files))
-    if (!edited.size) return
     const snapshotSince = info.snapshotSince && Date.parse(info.snapshotSince) <= Date.parse(info.startedAt)
       ? info.snapshotSince : info.startedAt
     this.park(conversationId, {
@@ -316,11 +320,12 @@ export class RunReporter {
     return false
   }
 
-  /** Carry verified file changes across a crash, never stale command or browser evidence. */
-  public restoreEdits(conversationId: string, files: string[], since: string): void {
+  /** Carry verified file changes and digest-bound checks, never browser actions or raw task output. */
+  public restoreEdits(conversationId: string, files: string[], since: string, tests: RunReportCommand[] = []): void {
     const ledger = this.ledgers.get(conversationId)
     if (!ledger) return
     ledger.snapshotSince = since
+    ledger.commands.push(...tests.map(test => ({ ...test })))
     for (const path of files) {
       if (needsVerification(path) && isPathInside(path, ledger.root)) {
         ledger.edited.add(toDisplayPath(relative(ledger.root, path)))
@@ -394,6 +399,56 @@ export class RunReporter {
       }
     }
     return stateOf(results)
+  }
+
+  /** Snapshot proof is scoped to this run. A pre-existing or externally changed
+   * file cannot satisfy a request just because its name matches. Read only
+   * bounded, regular files already written by a tool in the workspace. */
+  public async missingEvidence(id: string, request: CompletionRequest): Promise<string | undefined> {
+    const ledger = this.ledgers.get(id)
+    if (!ledger) return '缺少本轮验收记录'
+    ledger.missingEvidence = undefined
+    if (request.artifacts?.length) {
+      const since = ledger.snapshotSince ?? ledger.startedAt
+      const snapshots = this.deps.store.listSnapshots(id).filter(s => s.createdAt >= since && !isUndoSnapshot(s))
+      let bytes = 0
+      for (const output of request.artifacts) {
+        const file = resolve(ledger.root, output.file)
+        const snap = snapshots.find(s => relative(file, s.filePath) === '')
+        if (!snap?.afterSha256 || !isPathInside(file, ledger.root) || isPathInside(file, this.deps.artifactDirOf(id))) {
+          return '缺少指定文件的写入记录'
+        }
+        try {
+          const stat = await lstat(file)
+          if (!stat.isFile() || stat.nlink !== 1 || (bytes += stat.size) > 16 * 1024 * 1024 ||
+              relative(await realpath(ledger.root), await realpath(file)) !== relative(ledger.root, file)) {
+            return '指定文件无法安全核对'
+          }
+          const data = await readFile(file)
+          if (createHash('sha256').update(data).digest('hex') !== snap.afterSha256) return '指定文件已在写入后改变'
+          if (output.literal !== undefined && data.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n$/, '') !== output.literal) {
+            return '文件内容与要求的确切值不符'
+          }
+        } catch {
+          return '指定文件缺失或暂不可读'
+        }
+      }
+    }
+    if (request.commands?.length) {
+      this.refresh(ledger)
+      for (const command of request.commands) {
+        const matches = (entry: RunReportCommand | RunReportCheck) =>
+          commandKey(entry.command) === commandKey(command) && isDirectCheck(entry.command)
+        const latest = latestChecks(ledger.commands.filter(matches), ledger.checks.filter(matches), false, ledger.edited)
+        if (stateOf(latest) !== 'verified') return '没有指定命令在对应项目中通过的记录'
+      }
+    }
+    return undefined
+  }
+
+  public noteMissingEvidence(id: string, reason: string): void {
+    const ledger = this.ledgers.get(id)
+    if (ledger) ledger.missingEvidence = reason
   }
 
   /** A tool call of any agent of the conversation finished. */
@@ -509,7 +564,8 @@ export class RunReporter {
   /** The run ended: posts the report when it did anything. Returns the report, or null. */
   public async finish(
     conversationId: string,
-    outcome: RunReportInfo['outcome']
+    outcome: RunReportInfo['outcome'],
+    budget?: RunReportInfo['budget']
   ): Promise<RunReportInfo | null> {
     const ledger = this.ledgers.get(conversationId)
     if (!ledger) return null
@@ -527,7 +583,7 @@ export class RunReporter {
       commands.length === 0 &&
       ledger.checks.length === 0 &&
       ledger.pages.length === 0 &&
-      ledger.screenshots.length === 0 && !ledger.browserCheck
+      ledger.screenshots.length === 0 && !ledger.browserCheck && !ledger.missingEvidence
     ) {
       return null
     }
@@ -538,6 +594,7 @@ export class RunReporter {
       startedAt: ledger.startedAt,
       finishedAt: new Date(finishedMs).toISOString(),
       durationMs: finishedMs - ledger.startedMs,
+      ...(budget ? { budget: { ...budget } } : {}),
       outcome,
       files,
       totalAdded: files.reduce((n, f) => n + f.added, 0),
@@ -551,6 +608,10 @@ export class RunReporter {
     }
     if (ledger.browserCheck && !ledger.browserCheck.met) {
       info.verification = ledger.browserCheck.failed || info.verification === 'failing' ? 'failing' : 'unverified'
+    }
+    if (ledger.missingEvidence) {
+      info.missingEvidence = ledger.missingEvidence
+      if (info.verification !== 'failing') info.verification = 'unverified'
     }
     this.rememberChanges(conversationId, info)
     this.postCard(conversationId, info)
@@ -611,7 +672,7 @@ export class RunReporter {
       conversationId,
       agentName: 'system',
       role: 'system',
-      content: `${describeRunOutcome(info)}：${summarizeRunReport(info)}`,
+      content: `${describeRunOutcome(info)}：${info.missingEvidence ? info.missingEvidence + '，未标为完成。' : ''}${summarizeRunReport(info)}`,
       toolCalls: [view],
       turnIndex: this.deps.store.listMessages(conversationId).length + 1,
       createdAt: now

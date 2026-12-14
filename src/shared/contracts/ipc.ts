@@ -8,7 +8,7 @@ import type {
   SandboxCleanupResult,
   SandboxStatus
 } from './policy'
-import type { AutoCheckCardInfo, AutoCheckSettings, WorkspaceCheckDescription } from './checks'
+import type { AutoCheckCardInfo, AutoCheckSettings, TaskBudget, WorkspaceCheckDescription } from './checks'
 import type { RunReportInfo } from './reports'
 import type { ArtifactComment, ArtifactCommentIntent } from './comments'
 import type { MemoryEntry, MemoryScope, MemorySettings } from './memory'
@@ -207,6 +207,8 @@ export interface ToolCallViewRecord {
     unifiedDiff: string
     snapshotId: string
   }
+  /** Issued by the local task manager path only; not accepted from model output. */
+  goalTest?: { taskId: string; cwd: string; scope: string }
   /** Set on the card of an automatic check (name AUTO_CHECK_CARD_NAME) */
   autoCheck?: AutoCheckCardInfo
   /** Set on the report shown when a run ends (name RUN_REPORT_CARD_NAME) */
@@ -231,6 +233,7 @@ export interface ChatMessageRecord {
 }
 
 export type AgentStreamEvent =
+  | { type: 'run:budget'; conversationId: string; budget: TaskBudget }
   | { type: 'computer:changed'; state: ComputerState | null }
   | { type: 'conversation:updated'; conversation: ConversationSummary }
   | { type: 'message:created'; message: ChatMessageRecord }
@@ -312,6 +315,7 @@ export interface DesktopAgentRendererApi {
     schedules: ScheduleJobInfo[]
     subagents: SubagentInstanceRecord[]
     swarm?: SwarmSessionState
+    budget?: TaskBudget
     pendingQuestion?: PendingQuestionRequest
     pendingApprovals?: PendingApprovalRequest[]
   }>

@@ -1,4 +1,5 @@
 import type { RunBrowserCheck } from '@shared/index'
+import { isDirectCheck } from '@shared/contracts/reports'
 
 /** A request for concrete evidence. This never grants permission, supplies shell
  * text, or interprets a model's claim as proof. Only the user's instruction is used. */
@@ -6,6 +7,9 @@ export interface CompletionRequest {
   skip: boolean
   require: 'test' | 'check' | null
   browser?: RunBrowserCheck['required']
+  /** Local-only comparison criteria; never turned into tool calls or put in reminders. */
+  artifacts?: RequestedArtifact[]
+  commands?: string[]
 }
 
 function userInstruction(input: string): string {
@@ -43,11 +47,62 @@ export function completionRequest(input: string): CompletionRequest {
   const noRun = /(?:请勿|不要|不许|禁止|无需|不必|不用|别|先不|跳过|停止)\s*(?:再|自动|实际)?\s*(?:跑|执行|运行|验收|实测|测试|验证|检查|调用工具|改动?任何(?!测试|用例|单测)|写入)|(?:仅|只)(?:读|分析|解释|讨论|给出?方案|看不改|做计划)/i
   const noAction = /\b(?:read[- ]only|without\s+(?:runn|test|execut|verif|performing (?:any )?(?:tests?|checks?))|(?:do not|don['’]t|never|skip|no)\s+(?:run|test|execut|check|verif|make (?:any )?changes|(?:edit|chang\w*|modify)\b(?!\s+(?:any |the )?(?:tests?|specs?|assertions?|test[- ]?files?)\b))|just (?:explain|review|plan))|^(?:stop|cancel|停下|暂停|取消|不用了)/i
   const skip = noRun.test(request) || noAction.test(request)
-  const question = /^(?:如何|怎么|怎样|能否解释|请解释|为什么|what\b|why\b|how\b|explain\b|describe\b|outline\b)/i.test(request)
-  const implement = /修复|修好|修正|实现|完成|改好|修改|改完|开发|新增|添加|重构|补全|做完|解决|修一下|改一下|写一个|\b(?:fix|implement|repair|resolve|finish|refactor|add|update|patch|build|create)\b/i.test(request)
-  if (skip || !implement || question) return { skip, require: null }
-  const tests = /\b(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test|node(?:\.exe)?\s+--test|pytest|unittest|vitest run|go test|cargo test|(?:run|rerun|pass)\b.{0,32}\btests?|and test\b)|(?:运行|执行|跑|重跑|复测|通过|跑通|跑完).{0,12}(?:测试|单测|用例|unittest|pytest)|(?:测试|单测|用例).{0,8}(?:通过|跑通|全绿|跑完)/i.test(request)
-  const verify = /实测|验证|验收|自测|检查通过|\b(?:verify|validate|smoke[- ]test|run (?:the )?checks?)\b/i.test(request)
+  if (skip || isExplanation(request)) return { skip, require: null }
+  const implement = /修复|修好|修正|实现|完成|改好|修改|改完|开发|新增|添加|重构|补全|做完|解决|修一下|改一下|(?:做|写|搞|创建|生成|新建)(?:一[个份套]|个)|\b(?:fix|implement|repair|resolve|finish|refactor|add|update|patch|build|create)\b/i.test(request)
+  const action = /运行|执行|重?跑|复测|通过|验收|自测|实测|\b(?:run|rerun|execute|pass|verify|validate)\b/i.test(request)
+  const tests = (implement || action || /^(?:请\s*)?(?:node\s+--test|npm (?:run )?test|pytest)\s*[.。!！]?$/i.test(request)) &&
+    /(?:\b(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?test|node(?:\.exe)?\s+--test|pytest|unittest|vitest run|go test|cargo test|dotnet test|(?:run|rerun|pass)\b.{0,32}\btests?|and test\b))|(?:运行|执行|跑|重跑|复测|通过|跑通|跑完).{0,12}(?:测试|单测|用例|unittest|pytest)|(?:测试|单测|用例).{0,8}(?:通过|跑通|全绿|跑完)/i.test(request)
   const browser = requestedBrowserWork(request)
-  return { skip: false, require: tests ? 'test' : verify ? 'check' : null, ...(browser ? { browser } : {}) }
+  const verify = (implement || action) && /实测|验证|验收|自测|检查通过|\b(?:verify|validate|smoke[- ]test|run (?:the )?checks?)\b/i.test(request)
+  // An explicit UI check has its own evidence; it is not a request to run an unrelated build.
+  return { skip: false, require: tests ? 'test' : verify && !browser ? 'check' : null, ...(browser ? { browser } : {}) }
+}
+
+function isExplanation(text: string): boolean {
+  return /^(?:(?:请|帮忙|帮我|麻烦)\s*)*(?:如何|怎么|怎样|能否解释|解释|说明|为什么|what\b|why\b|how\b|explain\b|describe\b|outline\b|tell me\b)|(?:教程|文档|说明|解释).{0,12}(?:如何|怎样|怎么)|\b(?:explain|describe|document)\s+how\s+to\b/i.test(text)
+}
+
+export interface RequestedArtifact {
+  file: string
+  literal?: string
+}
+
+/** Require a write receipt only for a clearly named output. Do not treat file
+ * references, examples, inputs, URLs, or instructions about editing as writes. */
+function namedOutputs(text: string): RequestedArtifact[] {
+  const outputs: RequestedArtifact[] = []
+  const directive = /(?:保存(?:为|到)|另存为|写入到?|写到|输出(?:为|到)|命名为|创建|生成|新建|(?:做|编写|写|创建|生成|新建)(?:一[个份])?(?:结果|输出)?文件|\b(?:save\s+(?:as|to)|write(?:\s+to)?|create)(?:\s+(?:a\s+|the\s+)?file(?:\s+named)?)?\s+)\s*[:：]?\s*[\x60"'“「]?((?:\.?[\\/])?(?:[\w.\-\u4e00-\u9fff]{1,100}[\\/]){0,10}[\w.\-\u4e00-\u9fff]{1,100}\.[a-z0-9]{1,12})(?=$|[\x60"'”」\s,，。；;！!、:：]|[，。]?并)/gi
+  for (const match of text.matchAll(directive)) {
+    const before = text.slice(Math.max(0, match.index - 18), match.index)
+    if (/(?:不要|不用|禁止|请勿|别|先不|不允许|无需|无需再|do not|don't|never|without)\s*(?:再|去)?\s*$/i.test(before)) continue
+    const file = match[1]!.replace(/\\/g, '/')
+    if (file.startsWith('/') || file.split('/').includes('..')) continue
+    const rest = text.slice(match.index! + match[0].length, match.index! + match[0].length + 230)
+    const value = /^[\x60"'”」]?\s*[,，:：]?\s*(?:内容(?:必须)?(?:为|是)|内容[:：]|(?:with )?(?:contents?|containing)(?:\s+of)?)\s*(?:[“"\x60]([^”"\x60\r\n]{1,160})[”"\x60]|(-?\d+(?:\.\d+)?)(?=$|[。；;，,\s]))/i.exec(rest)
+    outputs.push({ file, ...(value ? { literal: value[1] ?? value[2] } : {}) })
+    if (outputs.length >= 24) break
+  }
+  return outputs
+}
+
+/** A small allow-list of explicit runner names. Match the requested command,
+ * not an unrelated passing script. This is a comparison, never shell input. */
+export function taskRequirements(input: string): CompletionRequest {
+  const text = userInstruction(input)
+  const request = completionRequest(input)
+  if (!text || isExplanation(text) || /只读|只分析|只解释|只做计划|禁止写|不要写|不改动|read[- ]only|just (?:explain|plan|review)|do not (?:make changes|write)/i.test(text)) return request
+  const artifacts = namedOutputs(text)
+  if (artifacts.length) request.artifacts = artifacts
+  if (request.skip) return request
+  const commands = new Set<string>()
+  const runs = /(?:^|运行|执行|重?跑|跑通|通过|验收[:：]?|\b(?:run|execute|rerun|pass)\s+|[；;、])\s*[\x60"']?((?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|build|typecheck|lint|check)(?::[\w-]+)?|node(?:\.exe)?\s+--test(?:\s+[\w./\\-]+\.[cm]?js)?|(?:python(?:\.exe)?\s+-m\s+)?(?:pytest|unittest)(?:\s+discover)?|go test(?:\s+\.\/\.\.\.)?|cargo test|dotnet test|vitest run)(?=$|[\s，,。；;、.!\x60"'！]|到通过|通过)/gi
+  for (const match of text.matchAll(runs)) {
+    const command = match[1]!.replace(/\s+/g, ' ')
+    if (isDirectCheck(command)) commands.add(command)
+  }
+  if (commands.size) {
+    request.commands = [...commands]
+    request.require ??= 'check'
+  }
+  return request
 }

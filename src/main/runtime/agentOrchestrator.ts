@@ -5,10 +5,12 @@ import { join, resolve } from 'node:path'
 import { GEMINI_PAGE_ERROR, isGeminiFailureMessage, isGeminiNonAnswer, isGeminiRetryMessage } from '@shared/composerGuard'
 import { LOGIN_UNCONFIRMED } from '@shared/webAccount'
 import { FIRST_STEP_NOTE, GOAL_RECOVERY_NOTE, GOAL_SLICE, GoalContinuity } from './goalContinuity'
-import { armGoalRestart, restoreGoal, type RestoredGoal } from './goalRestart'
+import { budgetStop, newTaskBudget, reserveWebSend } from './taskBudget'
+import { armGoalRestart, GOAL_WAIT_AUTH, restoreGoal, testScope, type RestoredGoal } from './goalRestart'
 import { reportsNoLocalTools, splitWebReply } from '@shared/webReply'
 import type {
   ActivitySnapshot,
+  TaskBudget,
   AgentStreamEvent,
   ApprovalDecision,
   ArtifactComment,
@@ -72,7 +74,7 @@ import type { TerminalTaskManager } from '../tools/terminalTaskEngine'
 import { AutoCheckController } from './autoCheck'
 import { PageCheckController } from './pageCheck'
 import { RunReporter } from './runReport'
-import { completionRequest, isTaskContinuation, type CompletionRequest } from './completion'
+import { taskRequirements, isTaskContinuation, type CompletionRequest } from './completion'
 import type { MemoryManager } from './memory'
 import type { ContextCompactor } from './contextCompactor'
 import {
@@ -129,6 +131,7 @@ function needsFreshChatForModel(from: GeminiModelTier, to: GeminiModelTier): boo
 
 /** Why a run paused, in the words of a notification or the task overview */
 function describePauseForUser(reason: ActorRunOutcome['paused']): string {
+  if (reason === 'budget') return '本次任务预算已用完，进度已保留。发送“继续”可开启下一段预算。'
   if (reason === 'incomplete') return '任务还未验收：仍有待办、失败的检查，或缺少改动后的验证结果。'
   return reason === 'protocol_errors'
     ? 'Gemini 的回复连续几次没法解析，先停下了。回复一句话让它重试，或者换个模型。'
@@ -150,7 +153,7 @@ interface ActorRunOutcome {
   /** The run was stopped (user Stop, kill, shutdown) before it could finish */
   stopped?: boolean
   /** The run paused early without finishing; unprocessed input waits for the next run */
-  paused?: 'iteration_cap' | 'protocol_errors' | 'hook' | 'incomplete'
+  paused?: 'budget' | 'iteration_cap' | 'protocol_errors' | 'hook' | 'incomplete'
 }
 
 interface QueuedActorInput {
@@ -351,11 +354,29 @@ function parseLeadingSlashCommand(rawText: string): {
   return { cleanText: rawText }
 }
 
+interface PendingGoalRestart {
+  messageId: string
+  ticket: string
+  checking: boolean
+  waitAccount?: string
+  waitNotice?: string
+  waitUntil?: number
+  retryCount?: number
+  timer?: ReturnType<typeof setTimeout>
+}
+
 export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentExecutionDelegate {
   private readonly actors = new Map<string, ActorRuntimeHandle>()
-  /** Only the outstanding verification criterion, never a prompt, command or attachment. */
+  private readonly budgets = new Map<string, TaskBudget>()
+
+  public getTaskBudget(conversationId: string): TaskBudget | undefined {
+    const b = this.budgets.get(conversationId)
+    return b ? { ...b } : undefined
+  }
+
+  /** Only outstanding verification criteria; never replayed as a command or prompt. */
   private readonly pendingVerification = new Map<string, CompletionRequest>()
-  private readonly pendingRestarts = new Map<string, { messageId: string; ticket: string; checking: boolean }>()
+  private readonly pendingRestarts = new Map<string, PendingGoalRestart>()
   private readonly pendingQuestions = new Map<string, PendingQuestionEntry>()
   /** Tool calls waiting for the user to approve or reject them (by request id) */
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>()
@@ -492,7 +513,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         m.toolCalls?.some(t => t.runReport))?.toolCalls?.find(t => t.runReport)?.runReport
       if (report) this.runReports.rememberChanges(message.conversationId, report)
       if (previous) {
-        const request = completionRequest(previous.content)
+        const request = taskRequirements(previous.content)
         if (!request.skip && !request.require && report?.outcome === 'paused' && report.verification === 'failing') {
           request.require = 'check'
         }
@@ -528,29 +549,62 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     const t = this.deps.transport
     try {
       if (t.confirmGoalAccount) return await t.confirmGoalAccount(accountId, current)
-      return (await t.checkAccountAuth(accountId)).authenticated && current()
+      const original = this.deps.store.getAccount(accountId)
+      const auth = await t.checkAccountAuth(accountId)
+      return auth.authenticated && (!original?.email || !auth.email || original.email === auth.email) && current()
     } catch {
       return false
     }
   }
 
-  /**
-   * Called once after the real host is mounted. Validate both before and after checking
-   * the pinned account. No user prompt, command, attachment or unconfirmed submission
-   * is replayed. A crash during this path leaves only the ordinary manual checkpoint.
-   */
-  public async resumeInterruptedGoals(): Promise<void> {
+  private cancelRestart(id: string): void {
+    const entry = this.pendingRestarts.get(id)
+    if (entry?.timer) clearTimeout(entry.timer)
+    this.pendingRestarts.delete(id)
+  }
+
+  /** An account event is only a wake-up, never proof. The same task, chat,
+   * policy, account and project have to pass the full check again. */
+  public onGoalAccountReady(accountId: string): void {
+    if (![...this.pendingRestarts.values()].some(e => !e.checking && e.waitAccount === accountId)) return
+    void this.resumeInterruptedGoals(accountId).catch(() => console.warn('[Goal] 原账号复核未完成。'))
+  }
+
+  private waitForGoalAccount(id: string, entry: PendingGoalRestart, accountId: string): void {
+    entry.waitAccount = accountId
+    entry.waitUntil ??= Date.now() + 15 * 60_000
+    entry.waitNotice ??= this.insertSystemNotice(id, GOAL_WAIT_AUTH)
+    const attempt = entry.retryCount = (entry.retryCount ?? 0) + 1
+    const delay = [8_000, 25_000, 60_000][attempt - 1] ?? Infinity
+    if (entry.timer) clearTimeout(entry.timer)
+    // Passive probes only; never choose a profile or submit a prompt while waiting.
+    entry.timer = setTimeout(() => {
+      if (!this.disposed && this.pendingRestarts.get(id) === entry) this.onGoalAccountReady(accountId)
+    }, Math.max(1, Math.min(delay, entry.waitUntil - Date.now())))
+    entry.timer.unref?.()
+    entry.checking = false
+  }
+
+  /** The DB ticket is claimed once. Only an in-memory, bounded wait may
+   * survive a slow login; a second crash falls back to manual inspection. */
+  public async resumeInterruptedGoals(accountId?: string): Promise<void> {
     for (const [id, entry] of this.pendingRestarts) {
-      if (entry.checking || this.disposed) continue
+      if (entry.checking || this.disposed || (accountId && entry.waitAccount !== accountId)) continue
       entry.checking = true
       const current = () => !this.disposed && this.pendingRestarts.get(id) === entry &&
+        (!entry.waitUntil || entry.waitUntil > Date.now()) &&
         !this.actors.has(this.makeActorKey(id, 'primary')) && !this.isConversationAnyActorRunning(id)
-      const validate = () => current() ? restoreGoal(this.deps.store, entry.messageId, entry.ticket) : undefined
+      const validate = () => current() ? restoreGoal(this.deps.store, entry.messageId, entry.ticket, entry.waitNotice) : undefined
       const proof = validate()
       const ready = proof && await this.confirmGoalAccount(proof.accountId, current)
-      const goal = ready ? validate() : undefined
-      if (this.disposed || !this.pendingRestarts.delete(id)) continue
-      if (!goal || !this.autoChecks.canContinue(id)) {
+      if (this.disposed || this.pendingRestarts.get(id) !== entry) continue
+      const goal = proof && validate()
+      if (!ready && goal && this.autoChecks.canContinue(id) && (entry.retryCount ?? 0) < 8) {
+        this.waitForGoalAccount(id, entry, goal.accountId)
+        continue
+      }
+      this.cancelRestart(id)
+      if (!goal || !ready || !this.autoChecks.canContinue(id)) {
         if (this.deps.store.getConversation(id)) this.insertSystemNotice(id,
           '上次目标已中断。文件、任务或原账号状态未通过复核，已暂停。确认进度后可发送“继续”。')
         continue
@@ -576,7 +630,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
 
   /** Drops what is kept in memory for a deleted conversation. */
   public forgetConversation(conversationId: string): void {
-    this.pendingRestarts.delete(conversationId)
+    this.cancelRestart(conversationId)
+    this.budgets.delete(conversationId)
     this.pendingVerification.delete(conversationId)
     this.autoChecks.forgetConversation(conversationId)
     this.pageChecks.forgetConversation(conversationId)
@@ -833,7 +888,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
   }
 
   public async abortConversation(conversationId: string): Promise<void> {
-    this.pendingRestarts.delete(conversationId)
+    this.cancelRestart(conversationId)
     this.pendingVerification.delete(conversationId)
     this.runReports.cancelPending(conversationId)
     this.deps.taskManager.detachWakeups(conversationId)
@@ -890,7 +945,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     attachments?: AttachmentPayload[]
     model?: GeminiModelTier
   }): Promise<void> {
-    this.pendingRestarts.delete(opts.conversationId)
+    this.cancelRestart(opts.conversationId)
     const internal = this.deps.store.getConversationInternal(opts.conversationId)
     if (!internal) {
       throw new Error(`Conversation "${opts.conversationId}" does not exist.`)
@@ -1553,6 +1608,14 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       droppedUserMessages: 0,
       settled
     }
+    if (!chat) {
+      const lead = opts.agentRole === 'primary' || opts.agentRole === 'coordinator'
+      const fresh = lead && opts.inputSource === 'user' && !this.isConversationAnyActorRunning(opts.conversationId)
+      if (fresh || opts.restoredGoal || !this.budgets.has(opts.conversationId)) {
+        this.budgets.set(opts.conversationId, opts.restoredGoal?.budget ??
+          newTaskBudget(this.deps.store.getAutoCheckSettings(), fresh ? opts.initialPrompt : ''))
+      }
+    }
     this.actors.set(actorKey, handle)
     if (!chat && opts.agentRole === 'primary') {
       const resume = opts.inputSource === 'user'
@@ -1561,7 +1624,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       handle.resumeCheck = this.runReports.begin(opts.conversationId, resume)
       if (opts.restoredGoal) {
         handle.resumeCheck = true
-        this.runReports.restoreEdits(opts.conversationId, opts.restoredGoal.editedFiles, opts.restoredGoal.startedAt)
+        this.runReports.restoreEdits(opts.conversationId, opts.restoredGoal.editedFiles, opts.restoredGoal.startedAt,
+          opts.restoredGoal.tests)
       }
     }
 
@@ -1623,7 +1687,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             if (runOutcome === 'finished' || runOutcome === 'stopped') this.pendingVerification.delete(opts.conversationId)
             // Evidence of what the run did: files, commands, checks, pages and screenshots
             await this.runReports
-              .finish(opts.conversationId, runOutcome)
+              .finish(opts.conversationId, runOutcome, this.getTaskBudget(opts.conversationId))
               .catch((err: unknown) => console.warn('[RunReport] could not post the report:', err))
           }
           // Told once nothing else of the conversation runs (workers, subagents, a queued next run)
@@ -2087,6 +2151,23 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       pendingInput = retryOfSameInput ? carried : mergeTurnInputs(carried, pendingInput)
     }
 
+    // All autonomous follow-ups and helpers draw from one pool. Only an explicit
+    // new user dispatch (including manual “continue”) starts a fresh allowance.
+    const budget = this.budgets.get(opts.conversationId)!
+    const emitBudget = () => this.deps.emitEvent({
+      type: 'run:budget', conversationId: opts.conversationId, budget: { ...budget }
+    })
+    const pauseAtBudget = () => {
+      const reason = budgetStop(budget) === 'time' ? '用时' : '网页发送次数'
+      this.stashResumeState(handle.actorKey, {
+        ...pendingInput, notices: ['[Run Paused] Local budget reached. Inspect progress and continue unfinished work only. Do not repeat successful operations.', ...pendingInput.notices]
+      })
+      handle.pauseReason = 'budget'
+      this.insertSystemNotice(opts.conversationId,
+        `本次任务${reason}已达上限（网页 ${budget.webSends}/${budget.maxWebSends} 次，限时 ${budget.maxMinutes} 分钟）。已保留进度，未标为完成。发送“继续”可开启下一段预算。`)
+      emitBudget()
+    }
+    emitBudget()
     const maxIterations = Math.max(
       1,
       Math.min(this.deps.maxReactIterationsPerRun ?? MAX_REACT_ITERATIONS_PER_RUN, opts.restoredGoal?.remaining ?? Infinity)
@@ -2099,7 +2180,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     let stopHookContinues = 0
     const continuing = handle.resumeCheck || (opts.inputSource === 'user' && isTaskContinuation(opts.initialPrompt))
     const previous = continuing && opts.agentRole === 'primary' ? this.pendingVerification.get(opts.conversationId) : undefined
-    let request = previous ?? completionRequest(opts.inputSource === 'user' ? opts.initialPrompt : '')
+    let request = previous ?? taskRequirements(opts.inputSource === 'user' ? opts.initialPrompt : '')
     let evidenceReminders = 0
     let browserReminders = 0
     let suppressEmptyFollowup = NO_AUTO_RETRY.test(opts.initialPrompt)
@@ -2109,7 +2190,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     const initialGoal = opts.agentRole === 'primary' && (opts.inputSource === 'user' || opts.restoredGoal) && !carried &&
       !opts.initialAttachments?.length && !suppressEmptyFollowup
       ? this.deps.store.getConversation(opts.conversationId) : undefined
-    const continuity = new GoalContinuity(initialGoal?.mode === 'goal', opts.restoredGoal?.protectedEdits)
+    const continuity = new GoalContinuity(initialGoal?.mode === 'goal', opts.restoredGoal?.protectedEdits,
+      opts.restoredGoal?.tests.some(t => !t.stale))
     let replayReminder = false
     let reviewingCommittedAction = false
     let verifiedTests = new Set<string>()
@@ -2160,6 +2242,10 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         break
       }
 
+      if (budgetStop(budget)) {
+        pauseAtBudget()
+        break
+      }
       if (iter >= maxIterations) {
         // Pause instead of dropping the last results: they go out with the next message
         this.stashResumeState(handle.actorKey, {
@@ -2191,7 +2277,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         // "Continue" alone must neither drop the requirement nor reset the retry budget.
         const instruction = [...pendingInput.userMessages].reverse().find(text => !isTaskContinuation(text))
         if (instruction) {
-          request = completionRequest(instruction)
+          request = taskRequirements(instruction)
           suppressEmptyFollowup = NO_AUTO_RETRY.test(instruction)
           awaitingSmallStep = false
           this.pendingVerification.set(opts.conversationId, request)
@@ -2416,12 +2502,23 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         }
         if (handle.abortController.signal.aborted) break
 
+        if (!reserveWebSend(budget)) {
+          pauseAtBudget()
+          return lastAssistantProse
+        }
+        emitBudget()
         const restartBudget = !opts.restoredGoal && continuity.hasFiles && iter > 0 && !!meta.resumeChatId && !outbound.attachments.length &&
           !pendingInput.bodyTexts.length && !pendingInput.notices.length && !meta.toolFilter.enableComputerTools &&
           canContinueGoal(meta) ? maxIterations - iter - 1 : 0
         turn = await this.streamModelTurn(handle, opts, meta, outbound, reuseMessage,
-          restartBudget > 0 ? id => canContinueGoal(meta) && armGoalRestart(this.deps.store, id, restartBudget) : undefined)
+          restartBudget > 0 ? id => canContinueGoal(meta) && armGoalRestart(this.deps.store, id, restartBudget,
+            taskId => this.deps.taskManager.getTask(taskId), budget) : undefined)
         const failure = turn.error
+        if (failure?.delivered === false && !turn.content && !turn.thinking &&
+            !turn.liveToolViews.length && !turn.generatedAttachments.length) {
+          budget.webSends--
+          emitBudget()
+        }
         if (!failure || handle.abortController.signal.aborted || turn.blocked ||
             failure.delivered !== false || turn.content || turn.thinking || turn.liveToolViews.length ||
             turn.generatedAttachments.length || (meta.mode === 'goal' && suppressEmptyFollowup)) break
@@ -2830,29 +2927,39 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         }
 
         // Verification is based on tool exits, never on "done" in the reply. Only
-        // concrete implementation + verification requests enter this bounded loop.
-        if (opts.agentRole === 'primary' && request.require && (meta.mode === 'normal' || meta.mode === 'goal')) {
+        // explicit user requirements enter this bounded loop.
+        if (opts.agentRole === 'primary' && (request.require || request.artifacts?.length) && (meta.mode === 'normal' || meta.mode === 'goal')) {
           const id = opts.conversationId
           const testsOnly = request.require === 'test'
-          const state = testsOnly && this.runReports.verification(id, false) === 'failing'
+          const missing = await this.runReports.missingEvidence(id, request)
+          if (handle.abortController.signal.aborted || this.disposed) break
+          if (handle.inbox.length) {
+            pendingInput = this.drainInbox(handle)
+            continue
+          }
+          const state = !request.require ? 'verified' : testsOnly && this.runReports.verification(id, false) === 'failing'
             ? 'failing' : this.runReports.verification(id, testsOnly)
-          const waiting = this.runReports.pendingCheckIds(id).length > 0
-          if (waiting || state !== 'verified') {
+          const waiting = !!request.require && this.runReports.pendingCheckIds(id).length > 0
+          if (missing || waiting || state !== 'verified') {
             const reason = waiting ? '验证命令仍在后台运行' : state === 'failing'
-              ? '最新检查没有通过' : testsOnly ? '没有改动后通过的测试记录' : '缺少改动后的验证记录'
+              ? '最新检查没有通过' : missing ?? (testsOnly ? '没有改动后通过的测试记录' : '缺少改动后的验证记录')
             const budget = Math.min(2, this.deps.store.getAutoCheckSettings().maxFixRounds)
-            if (!waiting && evidenceReminders < budget && this.autoChecks.canContinue(id) &&
+            if (!waiting && !suppressEmptyFollowup && evidenceReminders < budget && this.autoChecks.canContinue(id) &&
                 !/[?？]\s*$/.test(turn.content)) {
               evidenceReminders++
+              const instruction = missing && !missing.includes('命令')
+                ? 'Local evidence for a requested output is missing or differs from the requested value. Check the exact file, name and content, then use the file tools for any missing work. Do not overwrite external changes. Observe all original verification requirements.'
+                : `${state === 'failing' ? 'The latest verification failed.' : 'There is no successful verification after the latest edits.'} Inspect the requested project, finish the implementation and run the requested ${testsOnly ? 'tests' : 'check'} with run_command in the correct Cwd as a standalone command. Match any explicitly named command, not a substitute. Use real exit codes.`
               pendingInput = {
                 ...emptyTurnInput(),
                 notices: [
-                  checkpoint(`[Completion Check] ${state === 'failing' ? 'The latest verification failed.' : 'There is no successful verification after the latest edits.'} Inspect the requested project, finish the implementation and run the requested ${testsOnly ? 'tests' : 'check'} with run_command in the correct Cwd as a standalone command. Use real exit codes. Never weaken tests, change scope, bypass permissions, or repeat a denied action. If blocked, report the blocker instead of claiming success.`,
+                  checkpoint(`[Completion Check] ${instruction} Never weaken tests, change scope, bypass permissions, or repeat a denied action. If blocked, report the blocker instead of claiming success.`,
                     `${reason}，让 Agent 继续处理（${evidenceReminders}/${budget}）。`)
                 ]
               }
               continue
             }
+            this.runReports.noteMissingEvidence(id, reason)
             this.insertSystemNotice(id, `任务尚未验收：${reason}。${waiting ? '后台命令结束后会自动通知。' : '本轮暂停，未标为完成。'}`)
             handle.pauseReason = 'incomplete'
             break
@@ -3625,7 +3732,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     }
   }
 
-  private insertSystemNotice(conversationId: string, content: string): void {
+  private insertSystemNotice(conversationId: string, content: string): string {
     const msg: ChatMessageRecord = {
       id: `msg_${randomUUID().slice(0, 12)}`,
       conversationId,
@@ -3637,6 +3744,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     }
     this.deps.store.insertMessage(msg)
     this.deps.emitEvent({ type: 'message:created', message: msg })
+    return msg.id
   }
 
   private describeActorForNotice(opts: { agentRole: ActorRole; agentName: string }): string {
@@ -3877,7 +3985,14 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             task.conversationId === opts.conversationId && task.status === 'completed' && task.exitCode === 0 &&
             isPathInside(task.cwd, opts.workspaceRoot) && task.commandLine === call.arguments.CommandLine &&
             isDirectCheck(task.commandLine) && classifyCommand(task.commandLine) === 'test' &&
-            !reportsEmptyTestRun(task.commandLine, task.recentOutput)) verifiedTests.add(call.callId)
+            !reportsEmptyTestRun(task.commandLine, task.recentOutput)) {
+          verifiedTests.add(call.callId)
+          if (opts.agentName === 'primary' && this.deps.store.getConversation(opts.conversationId)?.mode === 'goal' &&
+              this.deps.store.getAutoCheckSettings().autoResumeGoals !== false) {
+            const scope = testScope(opts.workspaceRoot)
+            if (scope) view.goalTest = { taskId: task.taskId, cwd: task.cwd, scope }
+          }
+        }
       }
       const changedFile = res.ok ? res.uiMeta?.diffPatch?.filePath : undefined
       if (changedFile) {
@@ -4227,7 +4342,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
 
   public async dispose(): Promise<void> {
     this.disposed = true
-    this.pendingRestarts.clear()
+    for (const id of this.pendingRestarts.keys()) this.cancelRestart(id)
     const handles = Array.from(this.actors.values())
     for (const actor of handles) {
       if (actor.checkpointId) this.deps.store.releaseLeadTurn(actor.checkpointId)

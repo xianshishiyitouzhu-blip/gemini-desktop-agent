@@ -31,6 +31,7 @@ import type {
   RunOutcome,
   ApprovalDecision,
   AutoCheckSettings,
+  TaskBudget,
   ExecutionPolicySettings,
   PendingApprovalRequest,
   PendingQuestionRequest,
@@ -269,6 +270,7 @@ export interface AgentWorkbenchState {
   // Run state per conversation
   runningByConv: Record<string, boolean>
   runErrorByConv: Record<string, string | undefined>
+  budgetByConv: Record<string, TaskBudget | undefined>
   runStartedAtByConv: Record<string, number | undefined>
 
   // Composer state
@@ -607,6 +609,7 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
 
   runningByConv: {},
   runErrorByConv: {},
+  budgetByConv: {},
   runStartedAtByConv: {},
 
   draftsByConv: {},
@@ -1224,6 +1227,7 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
         currentMode: detail.conversation.mode,
         currentModel: prev.draftModelsByConv[conversationId] ?? detail.conversation.model,
         messages: detail.messages,
+        budgetByConv: { ...prev.budgetByConv, [conversationId]: detail.budget },
         artifacts: detail.artifacts,
         selectedArtifactId: latestArtifact?.id ?? null,
         unreadArtifactNotice: null,
@@ -2742,6 +2746,10 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
         break
       }
 
+      case 'run:budget': {
+        set((prev) => ({ budgetByConv: { ...prev.budgetByConv, [event.conversationId]: event.budget } }))
+        break
+      }
       case 'run:status': {
         if (!event.running && event.conversationId === receiptFor) receiptFor = undefined
         set((prev) => ({

@@ -1,4 +1,4 @@
-import type { AutoCheckPhase } from './checks'
+import type { AutoCheckPhase, TaskBudget } from './checks'
 
 /** Name of the tool-call record that carries a run report (a system message of the transcript). */
 export const RUN_REPORT_CARD_NAME = 'run_report'
@@ -78,6 +78,7 @@ export interface RunReportPage extends RunEvidence {
 export type RunVerification = 'verified' | 'failing' | 'unverified' | 'not-needed'
 
 export interface RunReportInfo {
+  budget?: TaskBudget
   /** On a continuation include earlier edits, but do not count a pause as runtime. */
   snapshotSince?: string
   startedAt: string
@@ -93,6 +94,8 @@ export interface RunReportInfo {
   /** Screenshots taken during the run (absolute paths), page checks included */
   screenshots: string[]
   verification: RunVerification
+  /** A generic local status, never the requested file value or prompt. */
+  missingEvidence?: string
   /** Present only when requested by the user. Not a claim about business correctness. */
   browserCheck?: RunBrowserCheck
 }
@@ -134,7 +137,8 @@ export function reportsEmptyTestRun(command: string, output: string): boolean {
 }
 
 /** One line on how well the run's changes were checked. */
-export function describeRunVerification(info: Pick<RunReportInfo, 'verification' | 'browserCheck'>): string {
+export function describeRunVerification(info: Pick<RunReportInfo, 'verification' | 'browserCheck' | 'missingEvidence'>): string {
+  if (info.missingEvidence) return info.missingEvidence + '，尚未完成验收'
   const browser = info.browserCheck
   if (browser && !browser.met) {
     return browser.failed ? '浏览器操作失败，尚未完成验收' : '缺少要求的浏览器操作记录，尚未完成验收'

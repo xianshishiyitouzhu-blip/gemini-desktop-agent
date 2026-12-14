@@ -910,13 +910,20 @@ const AutoCheckSection: React.FC = () => {
         </Row>
         <Row
           title="目标任务中断后自动续做"
-          desc="仅限 /goal，实况网页可收起。通过启动器运行时，有有效断点的异常崩溃会尝试重开一次；也可在 1 小时内手动重开。先核对原账号、对话和文件。主动停止、正常退出、回执不明或外部操作不自动重放。"
+          desc="仅限 /goal，实况网页可收起。异常退出后可从有效断点重开一次；原账号未就绪时最多等待 15 分钟。主动停止、正常退出、回执不明或文件被外部修改时不自动重放。"
         >
           <Switch
             title="目标任务中断后自动续做"
             checked={settings.autoResumeGoals !== false}
             disabled={!settings.enabled || settings.maxFixRounds === 0}
             onChange={(v) => void patchAutoCheckSettings({ autoResumeGoals: v })}
+          />
+        </Row>
+        <Row title="断点有效期" desc="按最近一次安全断点计算。任务预算到期后，即使断点仍有效也会暂停。">
+          <SegmentedControl
+            value={String(settings.restartWindowHours ?? 1)}
+            options={[1, 4, 12].map(h => ({ value: String(h), label: h + ' 小时' }))}
+            onChange={v => void patchAutoCheckSettings({ restartWindowHours: Number(v) })}
           />
         </Row>
         <Row
@@ -928,6 +935,22 @@ const AutoCheckSection: React.FC = () => {
             disabled={!settings.enabled}
             onChange={(v) => void patchAutoCheckSettings({ pageCheck: v })}
           />
+        </Row>
+      </Card>
+
+      <Card className="px-4">
+        <Row title="每次 Agent 任务的网页发送上限" desc="自动补验、续做和协作助手共用同一份预算；只有明确未送达才退回次数。这不是 Google 的剩余额度。">
+          <select className="rounded-lg border border-line bg-surface px-2 py-1.5 text-[13px]" aria-label="网页发送上限"
+            value={settings.maxWebSends ?? 60} onChange={e => void patchAutoCheckSettings({ maxWebSends: Number(e.target.value) })}>
+            {Array.from({ length: 60 }, (_, i) => <option key={i} value={i + 1}>{i + 1} 次</option>)}
+          </select>
+        </Row>
+        <Row title="每次任务的发送时限" desc="从任务开始计时，包含重启和等待。到期不再发送下一轮，不强杀已在运行的命令。可在指令首行写“预算：8 次，20 分钟”收紧单次上限。">
+          <select className="rounded-lg border border-line bg-surface px-2 py-1.5 text-[13px]" aria-label="任务发送时限"
+            value={settings.maxTaskMinutes ?? 120} onChange={e => void patchAutoCheckSettings({ maxTaskMinutes: Number(e.target.value) })}>
+            {[...new Set([1, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 720, settings.maxTaskMinutes ?? 120])]
+              .sort((a, b) => a - b).map(m => <option key={m} value={m}>{m} 分钟</option>)}
+          </select>
         </Row>
       </Card>
 

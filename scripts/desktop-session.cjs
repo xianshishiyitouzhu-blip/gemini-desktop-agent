@@ -29,8 +29,10 @@ function hasTicket(filename, pid, now = Date.now()) {
     const { DatabaseSync } = require('node:sqlite')
     db = new DatabaseSync(filename, { readOnly: true })
     const policy = db.prepare("SELECT value_json FROM app_settings WHERE key='auto_check'").get()
+    let windowHours = 1
     if (policy) {
       const s = JSON.parse(policy.value_json)
+      if (s?.restartWindowHours === 4 || s?.restartWindowHours === 12) windowHours = s.restartWindowHours
       if (!s || s.enabled === false || s.autoResumeGoals === false || s.maxFixRounds === 0) return false
     }
     const rows = db.prepare(
@@ -38,8 +40,10 @@ function hasTicket(filename, pid, now = Date.now()) {
     ).all(pid)
     return rows.some(row => {
       const t = JSON.parse(row.goal_resume)
+      if (t?.budget && (t.budget.webSends >= t.budget.maxWebSends ||
+          now - t.budget.startedAtMs >= t.budget.maxMinutes * 60_000)) return false
       return t?.version === 1 && Number.isSafeInteger(t.issued) && t.issued <= now &&
-        now - t.issued <= 3_600_000 && Number.isSafeInteger(t.remaining) && t.remaining > 0 &&
+        now - t.issued <= windowHours * 3_600_000 && Number.isSafeInteger(t.remaining) && t.remaining > 0 &&
         typeof t.digest === 'string' && /^[0-9a-f]{64}$/.test(t.digest)
     })
   } catch {

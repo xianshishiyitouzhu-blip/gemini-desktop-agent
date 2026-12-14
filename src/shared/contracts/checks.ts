@@ -8,7 +8,18 @@
  *   (a typecheck script, tsc, ruff, cargo check, go vet, or the user's own command). Errors that were
  *   not there before its changes go back to it to fix, a limited number of times per run.
  */
+/** Counts requests that may have reached the website, not a provider balance. */
+export interface TaskBudget {
+  startedAtMs: number
+  webSends: number
+  maxWebSends: number
+  maxMinutes: number
+}
+
 export interface AutoCheckSettings {
+  maxWebSends?: number
+  maxTaskMinutes?: number
+  restartWindowHours?: number
   enabled: boolean
   /** Resume a bound /goal after a recoverable interruption, never a stopped run. */
   autoResumeGoals?: boolean
@@ -28,6 +39,9 @@ export const AUTO_CHECK_MAX_FIX_ROUNDS = 3
 export const DEFAULT_AUTO_CHECK_SETTINGS: AutoCheckSettings = {
   enabled: true,
   autoResumeGoals: true,
+  maxWebSends: 60,
+  maxTaskMinutes: 120,
+  restartWindowHours: 1,
   maxFixRounds: 2,
   customCommands: {},
   pageCheck: true

@@ -243,6 +243,21 @@ describe('Finding the project check', () => {
     ]) expect(completionRequest(s).browser, s).toBeUndefined()
   })
 
+  it('recognises an explicit check independently of the implementation verb', () => {
+    for (const verb of ['做一个', '写一个', '创建一个', '生成一个', '新建一个', '搞一个']) {
+      expect(completionRequest('帮我' + verb + '加法函数，保存为 sum.cjs，并运行 node --test。').require).toBe('test')
+      expect(completionRequest(verb + '页面，用内置浏览器打开 index.html 并点击保存。').browser).toBe('interact')
+    }
+    for (const prompt of ['请执行 node --test，告诉我失败用例。', 'Run npm test.', '请跑单元测试', 'Run the tests']) {
+      expect(completionRequest(prompt).require, prompt).toBe('test')
+    }
+    for (const prompt of ['如何运行 node --test？', '请说明如何执行 npm test', 'Explain how to run pytest',
+      '只分析问题，不要执行 npm test', '不要运行 node --test', '日志里出现了 node --test', 'What does npm test mean?',
+      '帮我解释运行 npm test 的含义', '写一个教程，说明怎样运行 node --test。']) {
+      expect(completionRequest(prompt).require, prompt).toBeNull()
+    }
+  })
+
   it('limits active verification to user tasks, including explicit instructions not to run', () => {
     for (const s of ['修复模块，不要改测试，跑 npm test 到通过', 'implement the parser and run the tests', '修好并跑通单测', 'fix the code and run npm.cmd test, do not change tests', "fix it; don't edit the tests. run python -m unittest", '修复功能，不要改动任何测试，跑 unittest 到通过']) {
       expect(completionRequest(s), s).toEqual({ skip: false, require: 'test' })

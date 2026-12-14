@@ -318,6 +318,56 @@ describe('Run report and page check in the agent loop', () => {
     return { runtime, ws, events }
   }
 
+  it.each(['做', '写', '创建', '生成', '新建'])('requires evidence even for “%s一个” when a model claims success', async verb => {
+    let turns = 0
+    const { runtime, ws, events } = setup(({ text }) => {
+      if (++turns === 1) return reply(calls(nonceOf(text), [['w', 'write_file', {
+        Path: 'sum.cjs', Content: 'module.exports = (a,b) => a-b'
+      }]]))
+      return reply('已完成，测试通过。')
+    })
+    writeFileSync(join(ws, 'proof.test.cjs'), "require('node:assert').equal(require('./sum.cjs')(40,2), 42)")
+    const conv = await runtime.createConversation({ mode: 'goal', workspacePath: ws })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: '帮我' + verb + '一个加法函数，保存为 sum.cjs，并运行 node --test。' })
+    await waitFor(() => finishedRuns(events) >= 1, 'missing evidence')
+    expect(turns).toBe(4)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'run:status', outcome: 'paused' }))
+    expect(reports(runtime.store.listMessages(conv.id))[0]).toMatchObject({ outcome: 'paused', verification: 'unverified' })
+  })
+
+  it.each(['absent', 'wrong path', 'wrong content', 'correct'])('checks a concrete requested artifact: %s', async scenario => {
+    let turns = 0
+    const { runtime, ws, events } = setup(({ text }) => {
+      if (++turns === 1 && scenario !== 'absent') return reply(calls(nonceOf(text), [['w', 'write_file', {
+        Path: scenario === 'wrong path' ? 'other.txt' : 'result.txt', Content: scenario === 'wrong content' ? '41' : '42\n'
+      }]]))
+      return reply('已完成。')
+    })
+    if (scenario === 'absent') writeFileSync(join(ws, 'result.txt'), '41')
+    const conv = await runtime.createConversation({ mode: 'goal', workspacePath: ws })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: '帮我做一个结果文件 result.txt，内容为 42。' })
+    await waitFor(() => finishedRuns(events) >= 1, 'artifact verification')
+    expect(events).toContainEqual(expect.objectContaining({ type: 'run:status', outcome: scenario === 'correct' ? 'finished' : 'paused' }))
+    if (scenario !== 'correct') expect(reports(runtime.store.listMessages(conv.id))[0]).toMatchObject({ outcome: 'paused', verification: 'unverified' })
+  })
+
+  it('a different green command does not prove the named test ran', async () => {
+    let turns = 0
+    const { runtime, ws, events } = setup(({ text }) => {
+      if (++turns === 1) return reply(calls(nonceOf(text), [['test', 'run_command', {
+        Cwd: '.', CommandLine: 'node verify.cjs', WaitMsBeforeAsync: 30000, toolSummary: 'test'
+      }]]))
+      return reply('测试通过。')
+    })
+    writeFileSync(join(ws, 'verify.cjs'), "require('node:assert').ok(true)")
+    const conv = await runtime.createConversation({ mode: 'goal', workspacePath: ws })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: '请执行 node --test。' })
+    await waitFor(() => finishedRuns(events) >= 1, 'named test')
+    expect(reports(runtime.store.listMessages(conv.id))[0]).toMatchObject({
+      outcome: 'paused', verification: 'unverified', commands: [{ command: 'node verify.cjs', exitCode: 0 }]
+    })
+  }, 60_000)
+
   it('reports the files with their net line counts and the commands with their results', async () => {
     let turn = 0
     const { runtime, ws, events } = setup(({ text }) => {

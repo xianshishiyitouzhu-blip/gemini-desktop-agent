@@ -137,6 +137,9 @@ export const RunReportCard: React.FC<{ message: ChatMessageRecord; toolCall: Too
         <span className="text-[13.5px] font-medium text-fg">{describeRunOutcome(info)}</span>
         <span className="text-[11px] text-fg-4">{formatClock(message.createdAt)}</span>
         <span className="flex-1" />
+        {info.budget && <span className="text-[11px] text-fg-4 tabular-nums" title="本次任务网页发送次数与预算上限，不是账号剩余额度">
+          网页 {info.budget.webSends}/{info.budget.maxWebSends} 次
+        </span>}
         <span className="text-[11px] text-fg-4 tabular-nums">用时 {formatDurationMs(info.durationMs)}</span>
       </div>
 

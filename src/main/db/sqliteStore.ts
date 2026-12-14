@@ -78,6 +78,8 @@ function normalizeExecutionPolicy(
 
 function normalizeAutoCheckSettings(raw: Partial<AutoCheckSettings> | undefined): AutoCheckSettings {
   const rounds = Number(raw?.maxFixRounds)
+  const bounded = (value: unknown, max: number, fallback: number) =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(1, Math.floor(value))) : fallback
   const customCommands: Record<string, string> = {}
   if (raw?.customCommands && typeof raw.customCommands === 'object') {
     for (const [folder, command] of Object.entries(raw.customCommands)) {
@@ -90,6 +92,9 @@ function normalizeAutoCheckSettings(raw: Partial<AutoCheckSettings> | undefined)
   return {
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_AUTO_CHECK_SETTINGS.enabled,
     autoResumeGoals: typeof raw?.autoResumeGoals === 'boolean' ? raw.autoResumeGoals : DEFAULT_AUTO_CHECK_SETTINGS.autoResumeGoals,
+    maxWebSends: bounded(raw?.maxWebSends, 60, 60),
+    maxTaskMinutes: bounded(raw?.maxTaskMinutes, 720, 120),
+    restartWindowHours: raw?.restartWindowHours === 4 || raw?.restartWindowHours === 12 ? raw.restartWindowHours : 1,
     maxFixRounds: Number.isFinite(rounds)
       ? Math.min(AUTO_CHECK_MAX_FIX_ROUNDS, Math.max(0, Math.floor(rounds)))
       : DEFAULT_AUTO_CHECK_SETTINGS.maxFixRounds,

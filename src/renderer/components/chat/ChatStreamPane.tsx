@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   X
 } from 'lucide-react'
+import type { TaskBudget } from '@shared/index'
 import { useAgentStore } from '@renderer/store/useAgentStore'
 import { parseModelSpec } from '@shared/index'
 import { basename, cx, formatElapsedSeconds } from '@renderer/lib/format'
@@ -39,12 +40,13 @@ const TRANSCRIPT_WIDTH = 'max-w-[768px]'
 /* Running indicator: ✻ spinner + shimmer verb + elapsed + Esc hint    */
 /* ------------------------------------------------------------------ */
 
-const RunningIndicator: React.FC<{ startedAt?: number; phase: string }> = ({ startedAt, phase }) => {
+const RunningIndicator: React.FC<{ startedAt?: number; phase: string; budget?: TaskBudget }> = ({ startedAt, phase, budget }) => {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
+  const left = budget ? Math.max(0, Math.ceil((budget.startedAtMs + budget.maxMinutes * 60_000 - now) / 60_000)) : 0
   const elapsedSec = startedAt ? Math.max(0, Math.floor((now - startedAt) / 1000)) : 0
 
   return (
@@ -53,6 +55,12 @@ const RunningIndicator: React.FC<{ startedAt?: number; phase: string }> = ({ sta
       <span className="gda-shimmer-text font-medium">{phase}</span>
       <span className="text-fg-4 text-[12px] tabular-nums">
         {startedAt ? `${formatElapsedSeconds(elapsedSec)} · ` : ''}
+        {budget && (
+          <span title="本次任务的网页发送预算，包含自动续做；不是 Google 剩余额度。"
+            className={budget.webSends >= budget.maxWebSends * 0.8 || left <= 2 ? 'text-amber-500' : ''}>
+            网页 {budget.webSends}/{budget.maxWebSends} 次 · 剩 {left} 分钟 ·{' '}
+          </span>
+        )}
         <Kbd className="mx-0.5">Esc</Kbd> 中断
       </span>
     </div>
@@ -213,6 +221,7 @@ export const ChatStreamPane: React.FC = () => {
   const loadingDetail = useAgentStore((s) => s.loadingDetail)
   const runningByConv = useAgentStore((s) => s.runningByConv)
   const runErrorByConv = useAgentStore((s) => s.runErrorByConv)
+  const budget = useAgentStore((s) => activeConversationId ? s.budgetByConv?.[activeConversationId] : undefined)
   const runStartedAtByConv = useAgentStore((s) => s.runStartedAtByConv)
   const createNewConversation = useAgentStore((s) => s.createNewConversation)
   const pushToast = useAgentStore((s) => s.pushToast)
@@ -418,7 +427,7 @@ export const ChatStreamPane: React.FC = () => {
                       </div>
                     ))}
 
-                    {isRunning && <RunningIndicator startedAt={runStartedAt} phase={runPhase} />}
+                    {isRunning && <RunningIndicator startedAt={runStartedAt} phase={runPhase} budget={chat ? undefined : budget} />}
                   </div>
                 )}
 

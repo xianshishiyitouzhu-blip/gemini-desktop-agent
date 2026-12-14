@@ -33,6 +33,7 @@ import type {
   ArtifactComment,
   ArtifactCommentIntent,
   AutoCheckSettings,
+  TaskBudget,
   MemoryEntry,
   MemoryScope,
   MemorySettings,
@@ -340,6 +341,11 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
 
   public emitStreamEvent(event: AgentStreamEvent): void {
     this.eventBus.emit('stream-event', event)
+    if (event.type === 'accounts:updated') {
+      for (const profile of event.accounts) {
+        if (profile.status === 'ready' && !profile.webPending) this.orchestrator?.onGoalAccountReady(profile.id)
+      }
+    }
   }
 
   public subscribeStreamEvents(listener: (event: AgentStreamEvent) => void): () => void {
@@ -413,6 +419,7 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
     swarm?: ReturnType<SqliteStore['getSwarmSessionState']> extends infer T
       ? Exclude<T, null>
       : never
+    budget?: TaskBudget
     pendingQuestion?: ReturnType<AgentOrchestrator['getPendingQuestionForConversation']>
     pendingApprovals?: PendingApprovalRequest[]
   }> {
@@ -433,6 +440,7 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
       schedules: this.store.listSchedules(conversationId),
       subagents: this.store.listSubagents(conversationId),
       swarm,
+      budget: this.orchestrator.getTaskBudget(conversationId),
       pendingQuestion: this.orchestrator.getPendingQuestionForConversation(conversationId),
       pendingApprovals: this.orchestrator.listPendingApprovals(conversationId)
     }
