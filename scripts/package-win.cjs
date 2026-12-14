@@ -112,7 +112,7 @@ const runtime = fs.realpathSync.native(join(root, 'node_modules/electron/dist'))
 assert.equal(read(join(runtime, 'version')).trim().replace(/^v/, ''), metadata.devDependencies.electron)
 copy(runtime, join(app, 'runtime'))
 for (const f of ['out/main', 'out/preload', 'out/renderer', 'resources/prompts',
-  'scripts/desktop-session.cjs', 'scripts/portable-integrity.cjs', 'scripts/test-workbench.cjs']) {
+  'scripts/desktop-session.cjs', 'scripts/portable-integrity.cjs', 'scripts/release-update.cjs', 'scripts/test-workbench.cjs']) {
   copy(join(root, f), join(app, f))
 }
 const { name, version, main, type } = metadata

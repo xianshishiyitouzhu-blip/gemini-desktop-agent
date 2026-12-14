@@ -30,6 +30,7 @@ desktop.ini
 *.har
 *.pem
 *.key
+*.dpapi
 *.pfx
 *.p12
 *.dmp
