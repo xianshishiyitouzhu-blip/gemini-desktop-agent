@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-skin="classic">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <title>Gemini Desktop Agent</title>
+    <script>
+      // Apply the saved theme and style before first paint to avoid a flash.
+      // Keep in step with lib/theme.ts and lib/skins.ts (storage keys, allowed styles per mode).
+      ;(function () {
+        var root = document.documentElement
+        try {
+          var pref = localStorage.getItem('gda.theme') || 'dark'
+          var resolved =
+            pref === 'system'
+              ? window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark'
+              : pref === 'light'
+                ? 'light'
+                : 'dark'
+          var allowed = resolved === 'light' ? ['classic', 'moon', 'paper'] : ['classic', 'warm', 'aurora']
+          var skin = localStorage.getItem('gda.skin.' + resolved)
+          root.setAttribute('data-theme', resolved)
+          root.setAttribute('data-skin', allowed.indexOf(skin) >= 0 ? skin : 'classic')
+        } catch (e) {
+          root.setAttribute('data-theme', 'dark')
+          root.setAttribute('data-skin', 'classic')
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root" class="h-screen w-screen overflow-hidden"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

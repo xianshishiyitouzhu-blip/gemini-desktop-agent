@@ -1,0 +1,633 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens — modelled on the Claude Code Desktop palette:
+ * warm neutral greys, a single terracotta accent, quiet hairline borders.
+ * Every component reads colours from these tokens, so light/dark themes are
+ * a pure variable swap on <html data-theme="...">.
+ */
+@theme inline {
+  --color-app: var(--gda-app);
+  --color-main: var(--gda-main);
+  --color-raised: var(--gda-raised);
+  --color-sunken: var(--gda-sunken);
+  --color-pop: var(--gda-pop);
+  --color-line: var(--gda-line);
+  --color-line-strong: var(--gda-line-strong);
+  --color-fg: var(--gda-fg);
+  --color-fg-2: var(--gda-fg-2);
+  --color-fg-3: var(--gda-fg-3);
+  --color-fg-4: var(--gda-fg-4);
+  --color-accent: var(--gda-accent);
+  --color-accent-hover: var(--gda-accent-hover);
+  --color-on-accent: var(--gda-on-accent);
+  --color-ok: var(--gda-ok);
+  --color-warn: var(--gda-warn);
+  --color-err: var(--gda-err);
+  --color-info: var(--gda-info);
+
+  --font-sans: "Segoe UI Variable Text", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-serif: "Source Serif 4", "Iowan Old Style", Georgia, "Noto Serif SC", "Source Han Serif SC",
+    "Songti SC", serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace;
+}
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --gda-app: #1f1e1d;
+  --gda-main: #262624;
+  --gda-raised: #30302e;
+  --gda-sunken: #1b1b19;
+  --gda-pop: #2c2c2a;
+  --gda-line: rgb(222 220 209 / 0.11);
+  --gda-line-strong: rgb(222 220 209 / 0.22);
+  --gda-fg: #f5f4ef;
+  --gda-fg-2: #c2c0b6;
+  --gda-fg-3: #9c9a92;
+  --gda-fg-4: #6f6d66;
+  --gda-accent: #d97757;
+  --gda-accent-hover: #e2896b;
+  --gda-on-accent: #ffffff;
+  --gda-ok: #7cb987;
+  --gda-warn: #e2ac57;
+  --gda-err: #e8705f;
+  --gda-info: #82a9d9;
+  --gda-shadow: 0 18px 50px rgb(0 0 0 / 0.55), 0 2px 8px rgb(0 0 0 / 0.35);
+  --gda-diff-add: rgb(124 185 135 / 0.13);
+  --gda-diff-add-gutter: rgb(124 185 135 / 0.2);
+  --gda-diff-del: rgb(232 112 95 / 0.13);
+  --gda-diff-del-gutter: rgb(232 112 95 / 0.2);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --gda-app: #f3f1ea;
+  --gda-main: #faf9f5;
+  --gda-raised: #ffffff;
+  --gda-sunken: #f0eee6;
+  --gda-pop: #ffffff;
+  --gda-line: rgb(31 30 29 / 0.11);
+  --gda-line-strong: rgb(31 30 29 / 0.22);
+  --gda-fg: #141413;
+  --gda-fg-2: #3d3d3a;
+  --gda-fg-3: #6b6a64;
+  --gda-fg-4: #9c9a92;
+  --gda-accent: #c6613f;
+  --gda-accent-hover: #b4532f;
+  --gda-on-accent: #ffffff;
+  --gda-ok: #2f7d43;
+  --gda-warn: #a26a12;
+  --gda-err: #c4402f;
+  --gda-info: #2f6db5;
+  --gda-shadow: 0 16px 44px rgb(20 20 19 / 0.14), 0 2px 6px rgb(20 20 19 / 0.08);
+  --gda-diff-add: rgb(47 125 67 / 0.1);
+  --gda-diff-add-gutter: rgb(47 125 67 / 0.16);
+  --gda-diff-del: rgb(196 64 47 / 0.09);
+  --gda-diff-del-gutter: rgb(196 64 47 / 0.15);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--gda-fg) 16%, transparent) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: color-mix(in oklab, var(--gda-fg) 14%, transparent);
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in oklab, var(--gda-fg) 26%, transparent);
+  }
+
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background-color: var(--gda-main);
+    color: var(--gda-fg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--gda-accent) 32%, transparent);
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--gda-accent) 70%, transparent);
+    outline-offset: 1px;
+  }
+
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: none;
+  }
+}
+
+/* Frameless Electron window drag helpers */
+.gda-drag-region {
+  -webkit-app-region: drag;
+}
+
+.gda-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Windows title-bar overlay (min/max/close) reserves this much on the right edge */
+.gda-wco-pad {
+  padding-right: 146px;
+}
+
+/* ---------- Style hooks ----------
+   Plain markers on the shell, panes and a few signature pieces (logo, composer, send button,
+   user bubble, approval card, greeting). They do nothing in the classic look; skins.css
+   restyles them per <html data-skin="...">. */
+.gda-title-strip {
+  display: none;
+}
+
+.gda-pane-panel {
+  background-color: var(--gda-panel, var(--gda-main));
+}
+
+.gda-logo,
+.gda-hero-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* ---------- Motion ---------- */
+@keyframes gda-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes gda-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes gda-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.gda-fade-in {
+  animation: gda-fade-in 0.18s ease-out both;
+}
+
+.gda-pop-in {
+  animation: gda-pop-in 0.14s ease-out both;
+}
+
+/* A message found by search, shown for a moment */
+@keyframes gda-flash {
+  0%,
+  35% {
+    background-color: color-mix(in srgb, var(--gda-accent) 16%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.gda-flash {
+  border-radius: 14px;
+  animation: gda-flash 1.8s ease-out both;
+}
+
+.gda-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--gda-fg-3) 0%,
+    var(--gda-fg-3) 40%,
+    var(--gda-fg) 50%,
+    var(--gda-fg-3) 60%,
+    var(--gda-fg-3) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: gda-shimmer 2.4s linear infinite;
+}
+
+.gda-shadow {
+  box-shadow: var(--gda-shadow);
+}
+
+/* ---------- Markdown prose ---------- */
+.gda-prose {
+  color: var(--gda-fg);
+  font-size: 14.5px;
+  line-height: 1.72;
+  word-break: break-word;
+}
+
+.gda-prose > div > *:first-child,
+.gda-prose > *:first-child {
+  margin-top: 0;
+}
+
+.gda-prose > div:last-child > *:last-child,
+.gda-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+/* Each top-level Markdown block has its own wrapper (so a streaming reply re-renders only its last
+   block); the wrapper adds no box, so spacing between blocks is unchanged. */
+.gda-prose .gda-md-block {
+  display: contents;
+}
+
+.gda-prose > div > .gda-md-block:first-child > *:first-child {
+  margin-top: 0;
+}
+
+.gda-prose > div:last-child > .gda-md-block:last-child > *:last-child {
+  margin-bottom: 0;
+}
+
+.gda-prose h1,
+.gda-prose h2,
+.gda-prose h3,
+.gda-prose h4 {
+  color: var(--gda-fg);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin-top: 1.4em;
+  margin-bottom: 0.55em;
+  line-height: 1.35;
+}
+
+.gda-prose h1 {
+  font-size: 1.36rem;
+}
+
+.gda-prose h2 {
+  font-size: 1.16rem;
+}
+
+.gda-prose h3 {
+  font-size: 1.02rem;
+}
+
+.gda-prose h4 {
+  font-size: 0.95rem;
+}
+
+.gda-prose p {
+  margin-top: 0.65em;
+  margin-bottom: 0.65em;
+}
+
+.gda-prose ul,
+.gda-prose ol {
+  margin: 0.6em 0;
+  padding-left: 1.5em;
+}
+
+.gda-prose ul {
+  list-style-type: disc;
+}
+
+.gda-prose ol {
+  list-style-type: decimal;
+}
+
+.gda-prose li {
+  margin: 0.28em 0;
+}
+
+.gda-prose li::marker {
+  color: var(--gda-fg-3);
+}
+
+.gda-prose strong {
+  font-weight: 600;
+  color: var(--gda-fg);
+}
+
+.gda-prose a {
+  color: var(--gda-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in oklab, var(--gda-accent) 40%, transparent);
+  transition: text-decoration-color 0.15s ease;
+  cursor: pointer;
+}
+
+.gda-prose a:hover {
+  text-decoration-color: var(--gda-accent);
+}
+
+.gda-prose a.gda-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0 0.4rem;
+  border-radius: 0.35rem;
+  background: color-mix(in oklab, var(--gda-fg) 6%, transparent);
+  border: 1px solid var(--gda-line);
+  color: var(--gda-fg);
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  text-decoration: none;
+}
+
+.gda-prose a.gda-file-link:hover {
+  border-color: var(--gda-line-strong);
+  background: color-mix(in oklab, var(--gda-fg) 10%, transparent);
+}
+
+.gda-prose :not(pre) > code {
+  background: color-mix(in oklab, var(--gda-fg) 7%, transparent);
+  border: 1px solid var(--gda-line);
+  color: var(--gda-fg);
+  padding: 0.08rem 0.36rem;
+  border-radius: 0.32rem;
+  font-size: 0.84em;
+}
+
+.gda-prose blockquote {
+  margin: 0.85em 0;
+  padding: 0.15rem 0 0.15rem 0.95rem;
+  border-left: 3px solid var(--gda-line-strong);
+  color: var(--gda-fg-2);
+}
+
+.gda-prose hr {
+  border: 0;
+  border-top: 1px solid var(--gda-line);
+  margin: 1.3em 0;
+}
+
+.gda-prose table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 0.9em 0;
+  font-size: 0.86rem;
+  border: 1px solid var(--gda-line);
+  border-radius: 0.6rem;
+  overflow: hidden;
+}
+
+.gda-prose th,
+.gda-prose td {
+  border-bottom: 1px solid var(--gda-line);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.gda-prose tr:last-child td {
+  border-bottom: 0;
+}
+
+.gda-prose th {
+  background: var(--gda-sunken);
+  color: var(--gda-fg);
+  font-weight: 600;
+}
+
+.gda-prose img {
+  max-width: 100%;
+  border-radius: 0.6rem;
+}
+
+.gda-katex-block {
+  margin: 0.9em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* ---------- Code blocks ---------- */
+.gda-code-wrap {
+  margin: 0.85em 0;
+  border: 1px solid var(--gda-line);
+  border-radius: 0.65rem;
+  overflow: hidden;
+  background: var(--gda-sunken);
+}
+
+.gda-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.32rem 0.5rem 0.32rem 0.85rem;
+  border-bottom: 1px solid var(--gda-line);
+  font-size: 0.72rem;
+  color: var(--gda-fg-3);
+  font-family: var(--font-mono);
+}
+
+.gda-code-lang {
+  color: var(--gda-fg-3);
+  font-size: 0.72rem;
+  letter-spacing: 0.01em;
+  text-transform: lowercase;
+}
+
+.gda-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.14rem 0.5rem;
+  border-radius: 0.35rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--gda-fg-3);
+  font-size: 0.7rem;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  user-select: none;
+  transition: all 0.15s ease;
+}
+
+.gda-code-copy-btn:hover {
+  color: var(--gda-fg);
+  background: color-mix(in oklab, var(--gda-fg) 8%, transparent);
+}
+
+.gda-code-copy-btn.is-copied {
+  color: var(--gda-ok);
+}
+
+.gda-code-wrap pre {
+  margin: 0;
+  padding: 0.8rem 0.95rem;
+  overflow-x: auto;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  color: var(--gda-fg);
+}
+
+/* ---------- GitHub-style alerts ---------- */
+.gda-alert {
+  margin: 0.9em 0;
+  padding: 0.65rem 0.95rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--gda-line);
+  border-left-width: 3px;
+  background: color-mix(in oklab, var(--gda-fg) 3%, transparent);
+}
+
+.gda-alert-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  font-size: 0.82rem;
+  margin-bottom: 0.25rem;
+}
+
+.gda-alert-body > *:first-child {
+  margin-top: 0;
+}
+
+.gda-alert-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.gda-alert-note {
+  border-left-color: var(--gda-info);
+}
+.gda-alert-note .gda-alert-title {
+  color: var(--gda-info);
+}
+
+.gda-alert-tip {
+  border-left-color: var(--gda-ok);
+  background: color-mix(in oklab, var(--gda-ok) 6%, transparent);
+}
+.gda-alert-tip .gda-alert-title {
+  color: var(--gda-ok);
+}
+
+.gda-alert-important {
+  border-left-color: var(--gda-accent);
+  background: color-mix(in oklab, var(--gda-accent) 6%, transparent);
+}
+.gda-alert-important .gda-alert-title {
+  color: var(--gda-accent);
+}
+
+.gda-alert-warning {
+  border-left-color: var(--gda-warn);
+  background: color-mix(in oklab, var(--gda-warn) 7%, transparent);
+}
+.gda-alert-warning .gda-alert-title {
+  color: var(--gda-warn);
+}
+
+.gda-alert-caution {
+  border-left-color: var(--gda-err);
+  background: color-mix(in oklab, var(--gda-err) 7%, transparent);
+}
+.gda-alert-caution .gda-alert-title {
+  color: var(--gda-err);
+}
+
+/* ---------- Diff rows ---------- */
+.gda-diff-add {
+  background: var(--gda-diff-add);
+}
+
+.gda-diff-add-gutter {
+  background: var(--gda-diff-add-gutter);
+}
+
+.gda-diff-del {
+  background: var(--gda-diff-del);
+}
+
+.gda-diff-del-gutter {
+  background: var(--gda-diff-del-gutter);
+}
+
+/* ---------- Form controls ---------- */
+.gda-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 9999px;
+  background: color-mix(in oklab, var(--gda-fg) 14%, transparent);
+  outline: none;
+}
+
+.gda-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  background: var(--gda-accent);
+  border: 2px solid var(--gda-main);
+  box-shadow: 0 0 0 1px var(--gda-accent);
+  cursor: pointer;
+}
+
+/* Passages of a plan or report the user commented on (CSS Custom Highlight API) */
+::highlight(gda-artifact-comment) {
+  background-color: rgb(250 204 21 / 0.3);
+}
+::highlight(gda-artifact-comment-active) {
+  background-color: rgb(250 204 21 / 0.6);
+}

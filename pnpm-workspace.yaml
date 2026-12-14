@@ -1,0 +1,6 @@
+allowBuilds:
+  electron: true
+  esbuild: true
+
+overrides:
+  "mermaid>katex": "0.19.1"

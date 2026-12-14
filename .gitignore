@@ -1,0 +1,42 @@
+# Generated outputs and throwaway profiles
+node_modules/
+out/
+dist/
+release/
+coverage/
+.gda/
+.gda-worktrees/
+*.log
+*.tmp
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Developer settings, local registries, account and model state
+.claude/
+.codex/
+.gemini/
+.vscode/
+.idea/
+.npmrc
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.har
+*.pem
+*.key
+*.pfx
+*.p12
+*.dmp
+*.bak
+*.zip
+ui-prototypes/
+ManagedBrowserProfiles/
+Partitions/
+Session Storage/
+Local Storage/

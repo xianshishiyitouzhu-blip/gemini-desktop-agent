@@ -1,0 +1,23 @@
+Gemini Desktop Agent  |  Windows x64  |  Public beta
+非官方客户端。此压缩包不含账号、API Key、模型或使用额度。
+
+1. 把整个 ZIP 解压到一个新目录，例如 D:\GeminiAgent。不要在压缩包里运行，也不要混合两个版本。
+2. 双击 Start.cmd。启动前会核对文件；不需要全局安装 Node.js 或 pnpm。
+3. 在“实况 Gemini Web”登录自己的账号，等到“就绪”。可选的“系统 Chrome 登录”使用应用专用的浏览器目录，登录状态在本机同步给对应的应用账号。
+4. Ctrl+Shift+N 只聊天。Ctrl+N 选择一个空目录或项目副本，让 Agent 做任务。
+   例如：/goal 在当前目录写一个本地待办网页，支持新增、完成和刷新后恢复。请自己测试并报告结果。
+5. 模型可能在一次任务中多轮调用网页。Agent 会把必要的文件内容和工具结果发到 Gemini。第一次先选非敏感项目，使用严格审批，保留命令沙箱。不要在项目里放密码、密钥或真实客户信息。
+6. 运行你的项目需要的工具（例如 Node.js、Python、Git、ripgrep）需按需另装。此包仅包含客户端自身的运行环境。
+
+设置与数据：%APPDATA%\GeminiDesktopAgent。更新版本先关闭旧窗口，解压新包到不同目录。不要上传这个数据目录或把它打进反馈附件。
+故障检查：在解压目录运行 .\Start.cmd --self-test，使用隔离数据和本地回复，不需要登录。
+本包未做应用代码签名。下载后请比对发行页的 SHA-256；本地校验用于发现缺件、意外改动，不是签名。
+
+English
+Extract the entire ZIP into a new folder and double-click Start.cmd. Sign in with your own Google account.
+Ctrl+Shift+N opens a chat; Ctrl+N opens a project task. Project contents and tool results can be sent to Gemini.
+Start with a disposable folder, keep the command sandbox on and use strict approvals for unfamiliar projects.
+Run .\Start.cmd --self-test from PowerShell for an isolated offline smoke test. This application is unsigned.
+The bundle includes the desktop runtime, not a complete development environment for your projects.
+Source and documentation: https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent
+See LICENSE.md, THIRD-PARTY-NOTICES.txt and app/runtime/LICENSE*.

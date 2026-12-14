@@ -1,0 +1,62 @@
+{
+  "name": "gemini-desktop-agent",
+  "version": "1.0.0-beta.1",
+  "private": true,
+  "description": "Unofficial Windows desktop agent for Gemini Web, with project-scoped tools, local checks and resumable goals.",
+  "license": "SEE LICENSE IN LICENSE.md",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent.git"
+  },
+  "main": "./out/main/index.cjs",
+  "type": "module",
+  "engines": {
+    "node": ">=24.14.0 <25"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "start": "electron ./out/main/index.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:web": "node scripts/test-webview.cjs",
+    "test:agent": "node scripts/test-agent.cjs",
+    "setup:electron": "install-electron",
+    "test:resume": "node scripts/test-goal-restart.cjs",
+    "desktop:build": "node scripts/ensure-desktop.cjs",
+    "desktop:check": "node scripts/ensure-desktop.cjs --check",
+    "test:workbench": "node scripts/test-workbench.cjs",
+    "package:win": "node scripts/package-win.cjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.11.0",
+    "diff": "8.0.4",
+    "iconv-lite": "0.6.3",
+    "katex": "0.19.1",
+    "lucide-react": "^0.511.0",
+    "marked": "^15.0.12",
+    "mermaid": "^11.6.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "ws": "^8.18.2",
+    "yaml": "^2.8.0",
+    "zod": "4.6.7",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/node": "24.19.5",
+    "@types/react": "^19.1.5",
+    "@types/react-dom": "^19.1.5",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.5.0",
+    "electron": "45.7.0",
+    "electron-vite": "^3.1.0",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "4.1.12"
+  }
+}

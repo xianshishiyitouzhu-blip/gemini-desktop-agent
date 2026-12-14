@@ -1,0 +1,50 @@
+name: Windows checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install from the lockfile and build
+        run: .\install-agent.cmd --ci
+      - name: Check TypeScript
+        run: .\node_modules\.bin\tsc.cmd --noEmit
+      - name: Test web transport, desktop workflows and goal recovery
+        run: >
+          .\node_modules\.bin\vitest.cmd run
+          tests/remote_policy.test.ts tests/transport_navigation.test.ts
+          tests/composer_guard.test.ts tests/web_account.test.ts tests/model_picker.test.ts
+          tests/desktop_flow.test.ts tests/desktop_launcher.test.ts
+          tests/portable_distribution.test.ts tests/long_run_stability.test.ts
+      - name: Launch a clean workbench without an account
+        run: node scripts/test-workbench.cjs
+      - name: Test the web preload on local pages only
+        run: node scripts/test-webview.cjs
+      - name: Test parked rendering and process restarts
+        run: node scripts/test-goal-restart.cjs

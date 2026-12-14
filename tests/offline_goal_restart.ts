@@ -1,0 +1,103 @@
+import { app } from 'electron'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import assert from 'node:assert/strict'
+import { createGeminiBridgeSuite } from '@main/bridge'
+import { DesktopAgentRuntime } from '@main/runtime'
+import type { RawStreamChunk } from '@shared/index'
+
+async function probe() {
+  assert(process.argv.includes('--offline-goal-exit'))
+  const [kind, phase] = process.argv.slice(-2)
+  assert(kind && ['confirmed', 'ambiguous', 'changed', 'stop'].includes(kind))
+  assert(phase && ['start', 'recover', 'reopen'].includes(phase))
+  const dir = join(__dirname, kind)
+  await app.whenReady()
+  assert.equal(resolve(app.getPath('userData')), join(dir, 'profile-' + phase))
+  const ws = join(dir, 'ws')
+  mkdirSync(ws, { recursive: true })
+  const bridge = createGeminiBridgeSuite({
+    mockMode: true, persistence: { loadPolicy: () => ({
+      minInterTurnDelayMs: 1, maxInterTurnDelayMs: 2, maxConcurrentPerAccount: 1,
+      autoPauseOnCaptcha: true, sanitizeUserAgent: true
+    }) }
+  })
+  const runtime = new DesktopAgentRuntime({
+    dataDir: join(dir, 'state'), defaultWorkspacePath: ws, customHomeDir: dir,
+    transport: bridge.transport, browserController: bridge.browserController, transportRetryDelayMs: 5
+  })
+  const ref = join(dir, 'conversation.txt')
+  const id = phase === 'start'
+    ? (await runtime.createConversation({ mode: 'goal', workspacePath: ws, model: '4-neon@low' })).id
+    : readFileSync(ref, 'utf8')
+  const outbound: string[] = []
+  let outcome: string | undefined
+  let abortRequested = false
+  runtime.subscribeStreamEvents(e => {
+    if (e.type === 'run:status' && e.outcome) outcome = e.outcome
+  })
+  async function* interrupt(): AsyncIterable<RawStreamChunk> {
+    if (kind !== 'ambiguous') yield { type: 'thinking_delta', delta: 'active' }
+    const row = runtime.store.db.prepare('SELECT owner_pid, goal_resume FROM lead_checkpoints').get()!
+    assert.equal(row.owner_pid, process.pid)
+    assert.equal(!!row.goal_resume, kind !== 'ambiguous')
+    if (kind === 'stop') {
+      abortRequested = true
+      await runtime.abortConversation(id)
+      return
+    }
+    // Intentionally skip runtime.shutdown, releaseLeadTurn, bridge disposal and SQLite close.
+    app.exit(74)
+    await new Promise<never>(() => {})
+  }
+  bridge.transport.setMockTurnResponder(({ text }) => {
+    outbound.push(text)
+    const n = (/\[ATCP:([a-z0-9]{4,12})/.exec(text) ?? /Session Nonce:\s*([a-z0-9]{4,12})/.exec(text))?.[1]
+    assert(n)
+    const answer = (delta: string): RawStreamChunk[] => [{ type: 'text_delta', delta }, { type: 'turn_complete', finishReason: 'stop' }]
+    function call(name: string, args: object) {
+      return answer('<ag:batch:' + n + '>\n<ag:call:' + n + ' id="op' + outbound.length + '" name="' + name +
+        '"><ag:args:' + n + '>' + JSON.stringify(args) + '</ag:args:' + n + '></ag:call:' + n + '>\n</ag:batch:' + n + '>')
+    }
+    if (phase === 'start') {
+      if (outbound.length === 1) return call('write_file', { Path: 'first.txt', Content: 'one write' })
+      return interrupt()
+    }
+    if (outbound.length === 1) return call('read_file', { Path: 'first.txt' })
+    if (outbound.length === 2) return call('write_file', { Path: 'second.txt', Content: 'resumed' })
+    return answer('Both files are ready.')
+  })
+  const shouldRun = phase === 'recover' && kind === 'confirmed'
+  if (phase === 'start') {
+    writeFileSync(ref, id, { flag: 'wx' })
+    await runtime.sendUserMessage({ conversationId: id, text: 'Create two files. SyntheticSingleRequest.' })
+  } else {
+    await runtime.orchestrator.resumeInterruptedGoals()
+  }
+  const until = Date.now() + 15000
+  while (!outcome && (phase === 'start' || shouldRun || runtime.orchestrator.isConversationRunning(id)) && Date.now() < until) {
+    await new Promise(r => setTimeout(r, 30))
+  }
+  if (phase === 'start') {
+    assert.equal(kind, 'stop')
+    assert(abortRequested)
+    assert.equal(outcome, 'stopped')
+  } else {
+    assert.equal(outbound.length, shouldRun ? 3 : 0)
+    if (shouldRun) {
+      assert.equal(outcome, 'finished')
+      assert.match(outbound[0]!, /\[Goal Recovery\]/)
+      assert.doesNotMatch(outbound[0]!, /SyntheticSingleRequest|one write|<ag:results:/)
+    }
+    assert.equal(readFileSync(join(ws, 'first.txt'), 'utf8'), kind === 'changed' ? 'manual edit' : 'one write')
+    assert.equal(existsSync(join(ws, 'second.txt')), kind === 'confirmed')
+    if (kind === 'confirmed') assert.equal(readFileSync(join(ws, 'second.txt'), 'utf8'), 'resumed')
+    const messages = runtime.store.listMessages(id)
+    assert.equal(messages.filter(m => m.role === 'user').length, 1)
+    assert.equal(messages.flatMap(m => m.toolCalls ?? []).filter(c => c.name === 'write_file').length,
+      kind === 'confirmed' ? 2 : 1)
+  }
+  await runtime.shutdown()
+  bridge.dispose()
+}
+probe().then(() => app.exit(0), err => { console.error(err); app.exit(1) })
