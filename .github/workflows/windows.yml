@@ -44,11 +44,11 @@ jobs:
           tests/portable_distribution.test.ts tests/long_run_stability.test.ts
           tests/auto_check.test.ts tests/run_report.test.ts tests/task_budget.test.ts
           tests/profile_care.test.ts tests/transcript_window.test.ts tests/release_update.test.ts
-          tests/maintenance_menu.test.ts
-      - name: Check Node compatibility and a failing then passing npm test in AppContainer
+          tests/maintenance_menu.test.ts tests/python_runtime.test.ts
+      - name: Check Python stdlib, Node compatibility and npm red-green in AppContainer
         run: >
           .\node_modules\.bin\vitest.cmd run tests/command_sandbox.test.ts
-          -t "chooses a test isolation flag|executes an actual npm test"
+          -t "chooses a test isolation flag|executes an actual npm test|executes Python stdlib unit tests"
       - name: Launch a clean workbench without an account
         run: node scripts/test-workbench.cjs
       - name: Test the web preload on local pages only

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { sandboxPythonInstall } from '@main/sandbox/runtimeTools'
 import {
   copyFileSync,
   existsSync,
@@ -1027,9 +1028,10 @@ class GateTest
     expect(run.outcome.task.recentOutput).toContain('PNPM_RESULT=41')
   }, 120_000)
 
-  it.skipIf(!isWindows || !existsSync(join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Python')))(
+  it.skipIf(!isWindows || (!sandboxPythonInstall() && process.env.GITHUB_ACTIONS !== 'true'))(
     'executes Python stdlib unit tests without the host site-packages',
     async () => {
+      expect(sandboxPythonInstall(), 'No supported Windows CPython distribution in the sandbox tool locations').toBeDefined()
       const ws = join(root, 'ws python')
       mkdirSync(ws)
       writeFileSync(join(ws, 'test_calc.py'), [

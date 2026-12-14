@@ -35,6 +35,7 @@ pnpm.cmd audit --registry=https://registry.npmjs.org
 - `test:web` 使用临时网页验证编辑器、模型、草稿、延迟回执和混合布局中的最终答复。
 - `test:agent` 故意制造失败、错误修复，再让一次成功检查结束任务。中间的 `Checks: failed` 是测试步骤；看最终退出码和 PASS 记录。
 - `test:resume` 在实际 Electron 进程中用本地回复测试后台绘制、2,000 条长会话导航与 7 种跨进程场景。回执不明、手动停止不会自动重开；被外部改动的文件不会继续写入。
+- Windows CI 在用户级和系统级标准目录以外，还会识别 [GitHub 托管 Windows 运行器的 Python 工具缓存](https://docs.github.com/en/actions/tutorials/build-and-test-code/python)。沙箱实际运行标准库 unittest、npm 红绿用例，以及先失败再修好的自动检查。常规桌面不会将任意 PATH、虚拟环境或项目里的解释器作为主机工具导入。
 - CI 运行类型检查、选定的跨机器回归、桌面启动、网页和重启测试。它不是所有本机测试或真实 Google 账号的替代。
 
 开发热重载：`pnpm.cmd dev`。使用 `pnpm.cmd start` 直接运行构建时，启动器不负责异常重开。开发环境测试应使用单独的配置目录，不能把登录或浏览器数据提交到 Git。

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { cp, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { isPathInside } from '../runtime/executionPolicy'
 
 type Stage = (emptyDirectory: string) => Promise<void>
@@ -186,16 +186,44 @@ async function nodeTools(root: string, stage: Stage): Promise<Runtime | undefine
   return { ...tools, nodeFlags: '--preserve-symlinks-main --preserve-symlinks --require="' + guard + '"' }
 }
 
+/** Only inspect stock CPython layouts. Do not use PATH, an active virtualenv,
+ * a project-supplied executable, or launch an interpreter outside the sandbox. */
+export function sandboxPythonInstall(): string | undefined {
+  const roots: { dir: string; hosted?: true }[] = []
+  const { LOCALAPPDATA, ProgramFiles, GITHUB_ACTIONS, RUNNER_OS, RUNNER_ENVIRONMENT, RUNNER_TOOL_CACHE } = process.env
+  if (LOCALAPPDATA && isAbsolute(LOCALAPPDATA)) roots.push({ dir: join(LOCALAPPDATA, 'Programs', 'Python') })
+  if (ProgramFiles && isAbsolute(ProgramFiles)) roots.push({ dir: ProgramFiles })
+  // GitHub-hosted Windows puts CPython in its versioned tool cache rather
+  // than the runner user's profile. Do not import this location on desktops.
+  if (GITHUB_ACTIONS === 'true' && RUNNER_ENVIRONMENT === 'github-hosted' && RUNNER_OS === 'Windows' &&
+      RUNNER_TOOL_CACHE && /^[A-Za-z]:[\\/]/.test(RUNNER_TOOL_CACHE) &&
+      /[\\/]hostedtoolcache[\\/]windows$/i.test(resolve(RUNNER_TOOL_CACHE))) {
+    roots.push({ dir: join(RUNNER_TOOL_CACHE, 'Python'), hosted: true })
+  }
+  for (const { dir, hosted } of roots) {
+    if (!realDirectory(dir)) continue
+    let names: string[]
+    try { names = readdirSync(dir) } catch { continue }
+    const installs = names.flatMap(name => {
+      const match = (hosted ? /^3\.(\d{1,2})\.(\d{1,5})$/ : /^Python(?:3| 3\.)(\d{1,2})$/i).exec(name)
+      return match ? [{
+        version: Number(match[1]), patch: Number(match[2] ?? 0),
+        folder: hosted ? join(dir, name, 'x64') : join(dir, name)
+      }] : []
+    })
+    for (const { version, folder } of installs.sort((a, b) => b.version - a.version || b.patch - a.patch)) {
+      if (realDirectory(folder) && normalFile(join(folder, 'python.exe')) &&
+          normalFile(join(folder, 'python3' + version + '.dll')) &&
+          realDirectory(join(folder, 'Lib')) && realDirectory(join(folder, 'Lib', 'encodings')) &&
+          normalFile(join(folder, 'Lib', 'encodings', '__init__.py'))) return folder
+    }
+  }
+  return undefined
+}
+
 async function pythonTools(root: string, stage: Stage): Promise<Runtime | undefined> {
-  if (!process.env.LOCALAPPDATA) return
-  const installs = join(process.env.LOCALAPPDATA, 'Programs', 'Python')
-  if (!realDirectory(installs)) return
-  const id = readdirSync(installs).filter(s => /^Python3\d{1,2}$/i.test(s))
-    .sort((a,b) => Number(b.slice(6)) - Number(a.slice(6)))
-    .find(s => normalFile(join(installs, s, 'python.exe')) && realDirectory(join(installs, s, 'Lib')))
-  if (!id) return
-  const install = join(installs, id)
-  if (!realDirectory(install)) return
+  const install = sandboxPythonInstall()
+  if (!install) return
   const files = readdirSync(install).filter(s => /^(?:python\.exe|python3\d{0,2}\.dll|vcruntime\d+(?:_\d+)?\.dll|DLLs|Lib)$/i.test(s))
   return stageRuntime(root, 'python', files.map(name => ({ source: join(install, name), dest: name })), stage)
 }
