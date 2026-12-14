@@ -40,6 +40,7 @@ import {
   describeGrantFailure,
   detectSandboxBlock,
   encodeCommandLine,
+  nodeTestIsolation,
   quoteWindowsArg,
   sandboxRefusal,
   sandboxProfileFor,
@@ -137,6 +138,12 @@ function runIn(
 }
 
 describe('Command sandbox — helpers', () => {
+  it('chooses a test isolation flag accepted by the staged Node rather than the desktop runtime', () => {
+    for (const v of ['', 'unknown', 'v20.19', 'v22.7', 'v22.8beta']) expect(nodeTestIsolation(v)).toBe('unsupported')
+    for (const v of ['v22.8', 'v22.23.5', 'v23.0', 'v23.5']) expect(nodeTestIsolation(v)).toBe('cli')
+    for (const v of ['v23.6', 'v24.0', 'v24.23.0', 'v26.1']) expect(nodeTestIsolation(v)).toBe('env')
+  })
+
   it('suggests a branch only when Windows refused the label on the workspace itself', () => {
     const folder = 'E:/test workspace'
     const failed = (path: string) => new Error(`cannot give ${path} the Low integrity label sandboxed commands need to write there (that takes the right to change its owner), not granted`)
@@ -981,7 +988,11 @@ class GateTest
       const ws = join(root, 'ws npm with spaces')
       mkdirSync(ws)
       writeFileSync(join(ws, 'package.json'), JSON.stringify({ name: 'unit-probe', version: '1.0.0', scripts: { test: 'node --test probe.test.cjs' } }))
-      writeFileSync(join(ws, 'probe.test.cjs'), "const test = require('node:test'); test('real addition', () => require('node:assert/strict').equal(require('./math.cjs')(3, 4), 7))")
+      writeFileSync(join(ws, 'probe.test.cjs'), [
+        "const test = require('node:test')",
+        "require('node:fs').appendFileSync('runs.txt', process.env.GDA_SANDBOX + ';')",
+        "test('real addition', () => require('node:assert/strict').equal(require('./math.cjs')(3, 4), 7))"
+      ].join('\n'))
       writeFileSync(join(ws, 'math.cjs'), 'module.exports = (a,b) => a-b')
       const failure = await agentCommand(ws, 'npm test')
       expect(failure.asks).toEqual([])
@@ -989,6 +1000,7 @@ class GateTest
       if (failure.outcome.kind !== 'ran') return
       expect(failure.outcome.task.exitCode).not.toBe(0)
       expect(failure.outcome.task.recentOutput).toContain('real addition')
+      expect(readFileSync(join(ws, 'runs.txt'), 'utf8')).toBe('1;')
       writeFileSync(join(ws, 'math.cjs'), 'module.exports = (a,b) => a+b')
       const fixed = await agentCommand(ws, 'npm test')
       expect(fixed.asks).toEqual([])
@@ -997,6 +1009,7 @@ class GateTest
       expect(fixed.outcome.task.exitCode, fixed.outcome.task.recentOutput).toBe(0)
       expect(fixed.outcome.task.sandboxed).toBe(true)
       expect(fixed.outcome.task.recentOutput).toContain('real addition')
+      expect(readFileSync(join(ws, 'runs.txt'), 'utf8')).toBe('1;1;')
     }, 120_000
   )
 

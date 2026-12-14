@@ -269,6 +269,18 @@ export function encodeCommandLine(args: string[], spoolDir: string): string {
   return `@${file}`
 }
 
+// Read the version of the staged Node binary, not Electron's embedded Node.
+// On 22.8–23.5 the CLI accepts the isolation flag but NODE_OPTIONS rejects it,
+// including for ordinary commands unrelated to the test runner.
+export function nodeTestIsolation(version: string): 'env' | 'cli' | 'unsupported' {
+  const match = /^v(\d+)\.(\d+)(?:\.\d+)?$/.exec(version)
+  if (!match) return 'unsupported'
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  if (major > 23 || (major === 23 && minor >= 6)) return 'env'
+  return major === 23 || (major === 22 && minor >= 8) ? 'cli' : 'unsupported'
+}
+
 function findCsc(env: NodeJS.ProcessEnv = process.env): string | null {
   const windows = env.SystemRoot ?? env.WINDIR ?? 'C:\\Windows'
   for (const framework of ['Framework64', 'Framework']) {
@@ -458,6 +470,7 @@ export class CommandSandbox {
 
     let tools: Awaited<ReturnType<typeof commandTools>>
     let nodeOptions = ''
+    let testIsolation: ReturnType<typeof nodeTestIsolation> = 'unsupported'
     try {
       await this.ensureProfile(launcherPath, sid, workspace)
       tools = await commandTools(this.root, hooks.commandLine, async (emptyDir) => {
@@ -469,11 +482,8 @@ export class CommandSandbox {
         nodeOptions = tools.nodeFlags
         // Node's test runner defaults to a separate process per file using IPC. Recent
         // Node versions can run all tests in the same *sandboxed* Node process.
-        const version = await this.installedNodeVersion(launcherPath, tools.nodeExe)
-        const v = /^v(\d+)\.(\d+)/.exec(version)
-        if (v && (Number(v[1]) >= 23 || (Number(v[1]) === 22 && Number(v[2]) >= 8))) {
-          nodeOptions += ' --experimental-test-isolation=none'
-        }
+        testIsolation = nodeTestIsolation(await this.installedNodeVersion(launcherPath, tools.nodeExe))
+        if (testIsolation === 'env') nodeOptions += ' --test-isolation=none'
       }
     } catch (err) {
       return { ok: false, reason: 'Windows AppContainer 未准备好：' + errorText(err) }
@@ -509,6 +519,7 @@ export class CommandSandbox {
         GIT_CONFIG_GLOBAL: join(home, 'user.gitconfig'),
         GIT_CEILING_DIRECTORIES: dirname(workspace),
         ...(nodeOptions ? { NODE_OPTIONS: nodeOptions, NODE_COMPILE_CACHE: join(cache, 'node-cache') } : {}),
+        ...(testIsolation === 'cli' ? { GDA_TEST_ISOLATION_CLI: '1' } : {}),
         ...(tools.pythonHome ? { PYTHONHOME: tools.pythonHome, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' } : {}),
         npm_config_update_notifier: 'false',
         npm_config_userconfig: join(home, 'user.npmrc'),

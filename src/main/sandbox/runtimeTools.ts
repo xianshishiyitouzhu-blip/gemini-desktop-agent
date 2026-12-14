@@ -43,6 +43,16 @@ const PIPE_GUARD = [
   "const spawn = cp.ChildProcess.prototype.spawn",
   "cp.ChildProcess.prototype.spawn = function(opts) { check(opts); return Reflect.apply(spawn, this, arguments) }",
   "require('node:module').syncBuiltinESMExports()",
+  // Node 22.8–23.5: only a plain test invocation needs a CLI flag. This preload
+  // runs before tests, including under npm. Keep the child's AppContainer and
+  // inherited stdio. Do not replay user options or interpret filenames as flags.
+  "if (process.env.GDA_SANDBOX === '1' && process.env.GDA_TEST_ISOLATION_CLI === '1' &&",
+  "    process.execArgv.length === 1 && process.execArgv[0] === '--test') {",
+  "  const args = ['--experimental-test-isolation=none', '--test', '--', ...process.argv.slice(1)]",
+  "  const child = cp.spawnSync(process.execPath, args, { stdio: 'inherit', windowsHide: true })",
+  "  if (child.error) throw child.error",
+  "  process.exit(child.status ?? 1)",
+  "}",
   ''
 ].join('\n')
 

@@ -42,6 +42,10 @@ jobs:
           tests/composer_guard.test.ts tests/web_account.test.ts tests/model_picker.test.ts
           tests/desktop_flow.test.ts tests/desktop_launcher.test.ts
           tests/portable_distribution.test.ts tests/long_run_stability.test.ts
+      - name: Check Node compatibility and a failing then passing npm test in AppContainer
+        run: >
+          .\node_modules\.bin\vitest.cmd run tests/command_sandbox.test.ts
+          -t "chooses a test isolation flag|executes an actual npm test"
       - name: Launch a clean workbench without an account
         run: node scripts/test-workbench.cjs
       - name: Test the web preload on local pages only

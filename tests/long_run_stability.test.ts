@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -101,9 +101,7 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     runtimeOpts: { maxReactIterationsPerRun?: number; transportRetryDelayMs?: number } = {},
     existingRoot?: string
   ) {
-    // A Windows TEMP may use an 8.3 alias. Start in the canonical parent so
-    // the sandbox's no-redirect checks see exactly the directories we create.
-    const root = existingRoot ?? mkdtempSync(join(realpathSync.native(tmpdir()), 'gda-longrun-'))
+    const root = existingRoot ?? mkdtempSync(join(tmpdir(), 'gda-longrun-'))
     if (!existingRoot) tempDirs.push(root)
     const ws = join(root, 'ws')
     mkdirSync(ws, { recursive: true })
@@ -427,11 +425,16 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       const conv=await runtime.createConversation({workspacePath:ws,mode:'goal'})
       await runtime.sendUserMessage({conversationId:conv.id,text:'实现本地文件。'})
       await waitForSandboxRun(events, 1, 'sandboxed verification', 60_000)
+      const tasks = runtime.taskManager.listTasks(conv.id).filter(t => t.commandLine.startsWith('node'))
+      expect(tasks).toHaveLength(scenario === 'untrusted-result' ? 0 : 1)
+      for (const task of tasks) {
+        expect(task.exitCode, task.recentOutput.slice(-600)).toBe(0)
+        if (runtime.commandSandbox.isActive()) expect(task.sandboxed).toBe(true)
+      }
       const shouldFinish = scenario === 'verified' && runtime.commandSandbox.isActive()
       expect(prompts.filter(t => t.includes('[Goal Recovery]'))).toHaveLength(shouldFinish?1:0)
       expect(prompts.filter(t => t.includes('[Committed Check]'))).toHaveLength(shouldFinish?1:0)
       expect(events.some(e => e.type==='run:status' && e.outcome==='finished')).toBe(shouldFinish)
-      expect(runtime.taskManager.listTasks(conv.id).filter(t=>t.commandLine.startsWith('node'))).toHaveLength(scenario==='untrusted-result'?0:1)
       expect(prompts.length).toBeLessThanOrEqual(6)
     }, 75_000)
 
