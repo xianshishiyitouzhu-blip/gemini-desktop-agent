@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -61,6 +61,18 @@ async function waitFor(pred: () => boolean, label: string, timeoutMs = 10_000): 
 const finishedRuns = (events: AgentStreamEvent[]): number =>
   events.filter((e) => e.type === 'run:status' && !e.running).length
 
+// These tests must run entirely inside the sandbox. A pending prompt cannot be
+// answered by the fixture: report the blocker instead of silently timing out.
+async function waitForSandboxRun(events: AgentStreamEvent[], count: number, label: string, timeoutMs: number) {
+  await waitFor(() => {
+    const pending = events.find(e => e.type === 'approval:requested')
+    if (pending?.type === 'approval:requested') {
+      throw new Error(`${label}: unexpected ${pending.request.kind} approval: ${pending.request.reason}`)
+    }
+    return finishedRuns(events) >= count
+  }, label, timeoutMs)
+}
+
 const subagentUpdates = (events: AgentStreamEvent[]): number =>
   events.filter((e) => e.type === 'subagent:updated').length
 
@@ -89,7 +101,9 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     runtimeOpts: { maxReactIterationsPerRun?: number; transportRetryDelayMs?: number } = {},
     existingRoot?: string
   ) {
-    const root = existingRoot ?? mkdtempSync(join(tmpdir(), 'gda-longrun-'))
+    // A Windows TEMP may use an 8.3 alias. Start in the canonical parent so
+    // the sandbox's no-redirect checks see exactly the directories we create.
+    const root = existingRoot ?? mkdtempSync(join(realpathSync.native(tmpdir()), 'gda-longrun-'))
     if (!existingRoot) tempDirs.push(root)
     const ws = join(root, 'ws')
     mkdirSync(ws, { recursive: true })
@@ -412,7 +426,7 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       })
       const conv=await runtime.createConversation({workspacePath:ws,mode:'goal'})
       await runtime.sendUserMessage({conversationId:conv.id,text:'实现本地文件。'})
-      await waitFor(() => finishedRuns(events) > 0,'sandboxed verification',60_000)
+      await waitForSandboxRun(events, 1, 'sandboxed verification', 60_000)
       const shouldFinish = scenario === 'verified' && runtime.commandSandbox.isActive()
       expect(prompts.filter(t => t.includes('[Goal Recovery]'))).toHaveLength(shouldFinish?1:0)
       expect(prompts.filter(t => t.includes('[Committed Check]'))).toHaveLength(shouldFinish?1:0)
@@ -1010,7 +1024,7 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       m.toolCalls?.flatMap(t => t.runReport ? [t.runReport] : []) ?? []).at(-1)
     const send = async (ctx: typeof first, text: string, runs: number) => {
       await ctx.runtime.sendUserMessage({ conversationId: conv.id, text })
-      await waitFor(() => finishedRuns(ctx.events) >= runs, 'resume ' + stage, 90_000)
+      await waitForSandboxRun(ctx.events, runs, 'resume ' + stage, 90_000)
       return report(ctx.runtime)
     }
     const initial = await send(first, 'Fix the api and run the tests.', 1)
