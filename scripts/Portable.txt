@@ -7,17 +7,29 @@ Gemini Desktop Agent  |  Windows x64  |  Public beta
 4. Ctrl+Shift+N 只聊天。Ctrl+N 选择一个空目录或项目副本，让 Agent 做任务。
    例如：/goal 在当前目录写一个本地待办网页，支持新增、完成和刷新后恢复。请自己测试并报告结果。
 5. 模型可能在一次任务中多轮调用网页。Agent 会把必要的文件内容和工具结果发到 Gemini。第一次先选非敏感项目，使用严格审批，保留命令沙箱。不要在项目里放密码、密钥或真实客户信息。
-6. 运行你的项目需要的工具（例如 Node.js、Python、Git、ripgrep）需按需另装。此包仅包含客户端自身的运行环境。
+6. 可以在第一行输入“/goal 预算：8 次，20 分钟”，下一行写任务。这是本次发送上限，不是 Google 剩余额度。
+7. 运行你的项目需要的工具（例如 Node.js、Python、Git、ripgrep）需按需另装。此包仅包含客户端自身的运行环境。
 
 设置与数据：%APPDATA%\GeminiDesktopAgent。更新版本先关闭旧窗口，解压新包到不同目录。不要上传这个数据目录或把它打进反馈附件。
-故障检查：在解压目录运行 .\Start.cmd --self-test，使用隔离数据和本地回复，不需要登录。
-本包未做应用代码签名。下载后请比对发行页的 SHA-256；本地校验用于发现缺件、意外改动，不是签名。
+维护：先关闭客户端，双击 Maintenance.cmd。
+  1 程序和资料自检   2 只读检查   3 手动备份   4 导出脱敏诊断   5 预览备份   R 恢复菜单
+  C 联网检查更新   D 下载并校验新版 ZIP   Q 退出
+自检也可运行 .\Start.cmd --self-test。先检查隔离工作台，再检查资料，不用登录。
+PROFILE_BUSY：资料被占用，请正常退出程序再试。PROFILE_CORRUPT：请保留原件，选 5 查看可用备份。
+R 菜单需再次按 Y 确认。会话数据库恢复后会取消旧的自动续做和计划，保留原数据库。
+备份不含项目文件、附件或登录。请另外备份项目。不要发送数据库或备份，诊断文件导出到：
+%APPDATA%\GeminiDesktopAgent\agent-data\diagnostics
+请核对发行页 SHA-256。本项目使用签名清单验证更新，不是 Windows 代码签名。
+更新不自动安装。保留旧程序，把 Updates 内校验通过的 ZIP 解压到新目录。
+详细帮助：https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/blob/main/docs/MAINTENANCE.md
 
 English
 Extract the entire ZIP into a new folder and double-click Start.cmd. Sign in with your own Google account.
 Ctrl+Shift+N opens a chat; Ctrl+N opens a project task. Project contents and tool results can be sent to Gemini.
 Start with a disposable folder, keep the command sandbox on and use strict approvals for unfamiliar projects.
-Run .\Start.cmd --self-test from PowerShell for an isolated offline smoke test. This application is unsigned.
+Run .\Start.cmd --self-test for an isolated workbench test followed by a separate profile check.
+Close the app and open Maintenance.cmd to back up the database, diagnose startup or check for an update.
+The ZIP manifest is signed, not the Windows application. Updates never replace a running installation.
 The bundle includes the desktop runtime, not a complete development environment for your projects.
 Source and documentation: https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent
 See LICENSE.md, THIRD-PARTY-NOTICES.txt and app/runtime/LICENSE*.

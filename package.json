@@ -1,6 +1,6 @@
 {
   "name": "gemini-desktop-agent",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.0-beta.2",
   "private": true,
   "description": "Unofficial Windows desktop agent for Gemini Web, with project-scoped tools, local checks and resumable goals.",
   "license": "SEE LICENSE IN LICENSE.md",
