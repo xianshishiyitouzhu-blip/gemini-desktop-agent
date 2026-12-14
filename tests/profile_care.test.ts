@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, readdirSync
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { inspectProfile, prepareProfile, profileCommand, restoreProfile, rollbackSwap, saveProfile } from '@main/db/profileCare'
 import { SqliteStore } from '@main/db/sqliteStore'
 
@@ -39,6 +39,26 @@ afterEach(() => {
 })
 
 describe('Local profile care', () => {
+  it('previews the actual recovery slots and flags corruption without restoring or exposing metadata', async () => {
+    const { dir, recovery, seed, db } = setup()
+    seed().close()
+    const first = await saveProfile(dir, 'secret-version', true)
+    const last = await saveProfile(dir, 'secret-version')
+    const before = readFileSync(db)
+    writeFileSync(join(recovery, last), 'damaged')
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      expect(await profileCommand(dir, 'list-backups', 'test')).toBe(0)
+      expect(log.mock.calls).toHaveLength(2)
+      expect(log.mock.calls[0]?.[0]).toBe('PROFILE_POINT latest INVALID')
+      expect(log.mock.calls[1]?.[0]).toMatch(/^PROFILE_POINT previous auto local=.* SHA256_OK$/)
+      expect(JSON.stringify(log.mock.calls)).not.toContain('secret-version')
+      expect(JSON.stringify(log.mock.calls)).not.toContain(first)
+      expect(() => restoreProfile(dir)).toThrow()
+      expect(readFileSync(db)).toEqual(before)
+    } finally { log.mockRestore() }
+  })
+
   it('separates a first run, a locked writer, a readable database and a corrupt one without erasing it', async () => {
     const { dir, db, seed } = setup()
     expect(inspectProfile(dir).status).toBe('empty')

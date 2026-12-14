@@ -44,6 +44,7 @@ jobs:
           tests/portable_distribution.test.ts tests/long_run_stability.test.ts
           tests/auto_check.test.ts tests/run_report.test.ts tests/task_budget.test.ts
           tests/profile_care.test.ts tests/transcript_window.test.ts tests/release_update.test.ts
+          tests/maintenance_menu.test.ts
       - name: Check Node compatibility and a failing then passing npm test in AppContainer
         run: >
           .\node_modules\.bin\vitest.cmd run tests/command_sandbox.test.ts

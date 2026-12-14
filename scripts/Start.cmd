@@ -14,7 +14,7 @@ if /i "%~1"=="--self-test" goto :check
 if /i "%~1"=="--check-update" goto :update
 if /i "%~1"=="--download-update" goto :download
 set "task="
-for %%A in (--diagnose --read-only --backup --export-diagnostics --restore-latest --restore-previous --rollback-interrupted) do if /i "%~1"=="%%A" set "task=%%A"
+for %%A in (--diagnose --read-only --list-backups --backup --export-diagnostics --restore-latest --restore-previous --rollback-interrupted) do if /i "%~1"=="%%A" set "task=%%A"
 if defined task goto :maintenance
 if not "%~1"=="" goto :usage
 echo Checking application files...
@@ -42,7 +42,7 @@ exit /b %errorlevel%
 
 :usage
 echo Start.cmd [--check-update / --download-update]
-echo Start.cmd [--self-test / --diagnose / --read-only / --backup / --export-diagnostics]
+echo Start.cmd [--self-test / --diagnose / --read-only / --list-backups / --backup / --export-diagnostics]
 echo Start.cmd [--restore-latest / --restore-previous / --rollback-interrupted] --confirm
 exit /b 2
 

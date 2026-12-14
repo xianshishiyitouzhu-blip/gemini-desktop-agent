@@ -123,7 +123,7 @@ function start() {
 }
 
 function profile(raw, confirm) {
-  const allowed = ['--diagnose', '--read-only', '--export-diagnostics', '--backup', '--restore-latest',
+  const allowed = ['--diagnose', '--read-only', '--list-backups', '--export-diagnostics', '--backup', '--restore-latest',
     '--restore-previous', '--rollback-interrupted']
   if (!allowed.includes(raw)) return 2
   const changesProfile = ['--restore-latest', '--restore-previous', '--rollback-interrupted'].includes(raw)

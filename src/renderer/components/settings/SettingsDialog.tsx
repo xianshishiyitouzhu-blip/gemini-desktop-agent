@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { version as desktopVersion } from '../../../../package.json'
 import {
   Activity,
   Bell,
@@ -232,6 +233,19 @@ const GeneralSection: React.FC = () => {
               更换…
             </Button>
           </Row>
+        </Card>
+      </div>
+      <div>
+        <div className="text-[12px] font-medium text-fg-3 mb-1.5">资料与更新</div>
+        <Card className="px-4 py-3">
+          <div className="text-[13px] font-medium">Gemini Desktop Agent · v{desktopVersion}</div>
+          <p className="text-[12px] text-fg-3 mt-1.5 leading-relaxed">
+            Windows 免安装版：退出客户端，在启动目录双击 <code>Maintenance.cmd</code>。
+            可以检查、备份和恢复会话数据库，或导出不含聊天内容的诊断。项目文件和登录状态需另行保留。
+          </p>
+          <p className="text-[12px] text-fg-3 mt-1 leading-relaxed">
+            只有在维护工具中选择检查或下载更新时才会查询 GitHub 发行页。新版本会保存到 Updates，不会自动安装。
+          </p>
         </Card>
       </div>
     </div>

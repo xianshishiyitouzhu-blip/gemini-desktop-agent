@@ -303,13 +303,30 @@ export function restoreProfile(data: string, previous = false): string {
   return name
 }
 
-export const CARE_ACTIONS = ['diagnose', 'read-only', 'backup', 'restore-latest', 'restore-previous', 'rollback-interrupted', 'export-diagnostics'] as const
+export const CARE_ACTIONS = ['diagnose', 'read-only', 'list-backups', 'backup', 'restore-latest', 'restore-previous', 'rollback-interrupted', 'export-diagnostics'] as const
 export type CareAction = (typeof CARE_ACTIONS)[number]
 
 export async function profileCommand(dataDir: string, action: CareAction, version: string): Promise<number> {
   const data = resolve(dataDir)
   try {
-    if (action === 'backup') {
+    if (action === 'list-backups') {
+      if (!directory(data)) throw new ProfileError('no-backup')
+      const dir = join(data, 'recovery')
+      const entries = listPoints(dir).slice(0, 2)
+      if (!entries.length) throw new ProfileError('no-backup')
+      // Describe exactly the slots restoreProfile would use. Never skip an
+      // invalid point silently or echo untrusted metadata into the terminal.
+      for (const [index, name] of entries.entries()) {
+        const label = index === 0 ? 'latest' : 'previous'
+        try {
+          const point = verifiedPoint(dir, name)
+          const local = new Date(point.created).toLocaleString('sv-SE', { hour12: false })
+          console.log('PROFILE_POINT ' + label + ' ' + name.split('-')[0] + ' local=' + local + ' SHA256_OK')
+        } catch {
+          console.log('PROFILE_POINT ' + label + ' INVALID')
+        }
+      }
+    } else if (action === 'backup') {
       const file = await saveProfile(data, version)
       console.log('PROFILE_BACKUP_VERIFIED ' + basename(file))
     } else if (action === 'restore-latest' || action === 'restore-previous') {

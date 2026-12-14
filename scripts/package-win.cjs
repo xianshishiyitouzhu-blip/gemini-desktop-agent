@@ -112,12 +112,14 @@ const runtime = fs.realpathSync.native(join(root, 'node_modules/electron/dist'))
 assert.equal(read(join(runtime, 'version')).trim().replace(/^v/, ''), metadata.devDependencies.electron)
 copy(runtime, join(app, 'runtime'))
 for (const f of ['out/main', 'out/preload', 'out/renderer', 'resources/prompts',
-  'scripts/desktop-session.cjs', 'scripts/portable-integrity.cjs', 'scripts/release-update.cjs', 'scripts/test-workbench.cjs']) {
+  'scripts/desktop-session.cjs', 'scripts/portable-integrity.cjs', 'scripts/release-update.cjs', 'scripts/test-workbench.cjs',
+  'scripts/maintenance.txt', 'scripts/recovery.txt']) {
   copy(join(root, f), join(app, f))
 }
 const { name, version, main, type } = metadata
 write(join(app, 'package.json'), JSON.stringify({ name, version, main, type, private: true }, null, 2) + '\n')
 copy(join(root, 'scripts/Start.cmd'), join(bundle, 'Start.cmd'))
+copy(join(root, 'scripts/Maintenance.cmd'), join(bundle, 'Maintenance.cmd'))
 copy(join(root, 'scripts/Portable.txt'), join(bundle, 'README.txt'))
 copy(join(root, 'LICENSE.md'), join(bundle, 'LICENSE.md'))
 write(join(bundle, 'THIRD-PARTY-NOTICES.txt'), 'Electron and Chromium: app/runtime/LICENSE and LICENSES.chromium.html\n\n' +
