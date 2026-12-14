@@ -181,6 +181,7 @@ export const agentApi: DesktopAgentRendererApi = {
 
   selectWorkspaceFolder: () => ipcRenderer.invoke(IPC_CHANNELS.selectWorkspaceFolder),
 
+  getMessagePage: (conversationId, cursor) => ipcRenderer.invoke(IPC_CHANNELS.getMessagePage, conversationId, cursor),
   getConversationDetail: (conversationId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.getConversationDetail, conversationId),
 

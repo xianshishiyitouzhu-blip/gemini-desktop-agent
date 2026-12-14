@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowDown,
@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   X
 } from 'lucide-react'
+import { useTranscriptWindow } from './useTranscriptWindow'
 import type { TaskBudget } from '@shared/index'
 import { useAgentStore } from '@renderer/store/useAgentStore'
 import { parseModelSpec } from '@shared/index'
@@ -240,32 +241,14 @@ export const ChatStreamPane: React.FC = () => {
   const transcriptRef = useRef<HTMLDivElement>(null)
   const programmaticScrollGuardUntilRef = useRef<number>(0)
   const prevConvIdRef = useRef<string | null>(null)
-  const prevUserMsgCountRef = useRef<number>(0)
+  const prevUserIdRef = useRef<string | undefined>(undefined)
 
   const [stickToBottom, setStickToBottom] = useState(true)
-  const jumpToMessageId = useAgentStore((s) => s.jumpToMessageId)
-  const clearJumpToMessage = useAgentStore((s) => s.clearJumpToMessage)
-
-  // A search result: scroll to its message and flash it, once the conversation shows it
-  useEffect(() => {
-    if (!jumpToMessageId || loadingDetail) return
-    if (!messages.some((m) => m.id === jumpToMessageId)) return
-    const timer = setTimeout(() => {
-      const el = scrollContainerRef.current?.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(jumpToMessageId)}"]`
-      )
-      clearJumpToMessage()
-      if (!el) return
-      setStickToBottom(false)
-      programmaticScrollGuardUntilRef.current = Date.now() + 600
-      el.scrollIntoView({ block: 'center' })
-      el.classList.remove('gda-flash')
-      void el.offsetWidth
-      el.classList.add('gda-flash')
-    }, 150)
-    return () => clearTimeout(timer)
-  }, [jumpToMessageId, loadingDetail, messages, clearJumpToMessage])
-
+  const previousUserMessage = useAgentStore(s => s.previousUserMessage)
+  const latestUserId = useMemo(() => messages.findLast(m => m.role === 'user')?.id ?? previousUserMessage?.id,
+    [messages, previousUserMessage])
+  const history = useTranscriptWindow(scrollContainerRef, activeConversationId, messages, loadingDetail, latestUserId, setStickToBottom)
+  const browsing = history.archived
   const isRunning = Boolean(activeConversationId && runningByConv[activeConversationId])
   const runError = activeConversationId ? runErrorByConv[activeConversationId] : undefined
   const unconfirmed = runError?.startsWith('[DELIVERY_UNCONFIRMED]') ?? false
@@ -283,8 +266,7 @@ export const ChatStreamPane: React.FC = () => {
   const isAuthError = Boolean(runError) && !unconfirmed && !modelProblem && !wrongChat && !draftProblem &&
     isAuthRelatedErrorMessage(runError ?? '')
 
-  const hasRetryableUserMessage = useMemo(() => messages.some((m) => m.role === 'user'), [messages])
-  const userMessageCount = useMemo(() => messages.filter((m) => m.role === 'user').length, [messages])
+  const hasRetryableUserMessage = !!latestUserId
 
   const lastAssistantId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -324,7 +306,9 @@ export const ChatStreamPane: React.FC = () => {
 
   const performAutoScroll = useCallback((smooth: boolean) => {
     const el = scrollContainerRef.current
-    if (!el) return
+    // A queued frame or ResizeObserver from the old live page may still
+    // fire after the history page has mounted (especially in the background).
+    if (!el || el.dataset.transcript === 'history') return
     programmaticScrollGuardUntilRef.current = Date.now() + (smooth ? 260 : 120)
     if (smooth) {
       el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
@@ -335,32 +319,40 @@ export const ChatStreamPane: React.FC = () => {
 
   useEffect(() => {
     const convChanged = prevConvIdRef.current !== activeConversationId
-    const newUserTurnSent = !convChanged && userMessageCount > prevUserMsgCountRef.current
+    const newUserTurnSent = !convChanged && !!latestUserId && latestUserId !== prevUserIdRef.current
 
     prevConvIdRef.current = activeConversationId
-    prevUserMsgCountRef.current = userMessageCount
+    prevUserIdRef.current = latestUserId
 
     if (convChanged || newUserTurnSent) {
       setStickToBottom(true)
-      requestAnimationFrame(() => {
-        performAutoScroll(newUserTurnSent)
+      const raf = requestAnimationFrame(() => {
+        if (!useAgentStore.getState().jumpToMessageId) performAutoScroll(newUserTurnSent)
       })
+      return () => cancelAnimationFrame(raf)
     }
-  }, [activeConversationId, userMessageCount, performAutoScroll])
+  }, [activeConversationId, latestUserId, performAutoScroll])
 
   useEffect(() => {
-    if (!stickToBottom) return
+    if (!stickToBottom || browsing) return
     const raf = requestAnimationFrame(() => {
       performAutoScroll(false)
     })
     return () => cancelAnimationFrame(raf)
-  }, [streamSignature, stickToBottom, performAutoScroll])
+  }, [streamSignature, stickToBottom, browsing, performAutoScroll])
+
+  // Switching pages is synchronous: a hidden/minimized Electron window can
+  // defer animation frames indefinitely. Never leave a historical offset at the live tail.
+  useLayoutEffect(() => {
+    if (!browsing && stickToBottom && !loadingDetail) performAutoScroll(false)
+  }, [browsing, activeConversationId, loadingDetail, stickToBottom, performAutoScroll])
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < -4) setStickToBottom(false)
   }
 
   const handleScroll = () => {
+    if (browsing) return
     const el = scrollContainerRef.current
     if (!el) return
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
@@ -376,8 +368,9 @@ export const ChatStreamPane: React.FC = () => {
   }
 
   const scrollToBottomNow = () => {
+    history.reset()
     setStickToBottom(true)
-    performAutoScroll(true)
+    if (!browsing) performAutoScroll(true)
   }
 
   const showHero = !loadingDetail && messages.length === 0 && !runError && !pendingQuestion && !firstApproval
@@ -386,11 +379,11 @@ export const ChatStreamPane: React.FC = () => {
   // Mermaid diagrams, images loading): a view pinned to the bottom stays there.
   useEffect(() => {
     const el = transcriptRef.current
-    if (!el || !stickToBottom || typeof ResizeObserver === 'undefined') return
+    if (!el || browsing || !stickToBottom || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => performAutoScroll(false))
     observer.observe(el)
     return () => observer.disconnect()
-  }, [stickToBottom, showHero, loadingDetail, performAutoScroll])
+  }, [stickToBottom, browsing, showHero, loadingDetail, performAutoScroll])
 
   return (
     <main className="gda-pane gda-pane-main flex-1 min-w-0 h-full flex flex-col bg-main relative overflow-hidden">
@@ -406,6 +399,8 @@ export const ChatStreamPane: React.FC = () => {
               ref={scrollContainerRef}
               onWheel={handleWheel}
               onScroll={handleScroll}
+              data-transcript={browsing ? 'history' : 'live'}
+              style={{ overflowAnchor: 'none' }}
               className="flex-1 overflow-y-auto"
             >
               <QuoteSelectionButton containerRef={scrollContainerRef} />
@@ -417,17 +412,29 @@ export const ChatStreamPane: React.FC = () => {
                   </div>
                 ) : (
                   <div className="flex flex-col gap-7">
-                    {messages.map((msg) => (
+                    {history.hasEarlier && (
+                      <button type="button" data-page="older" disabled={history.busy} onClick={() => history.browse('older')}
+                        className="self-center rounded-full border border-line px-4 py-1.5 text-xs text-fg-3 hover:text-fg">
+                        {history.busy ? '正在加载…' : '查看更早的消息 ↑'}
+                      </button>
+                    )}
+                    {history.shown.map((msg) => (
                       <div key={msg.id} data-message-id={msg.id}>
                         <ChatMessageItem
                           message={msg}
                           isLastAssistant={msg.id === lastAssistantId && !isRunning && !runError}
-                          streaming={isRunning && msg.id === lastMessageId}
+                          streaming={!browsing && isRunning && msg.id === lastMessageId}
                         />
                       </div>
                     ))}
 
-                    {isRunning && <RunningIndicator startedAt={runStartedAt} phase={runPhase} budget={chat ? undefined : budget} />}
+                    {history.hasLater && (
+                      <button type="button" data-page="newer" disabled={history.busy} onClick={() => history.browse('newer')}
+                        className="self-center rounded-full border border-line px-4 py-1.5 text-xs text-fg-3 hover:text-fg">
+                        {history.busy ? '正在加载…' : '查看后续消息 ↓'}
+                      </button>
+                    )}
+                    {!browsing && isRunning && <RunningIndicator startedAt={runStartedAt} phase={runPhase} budget={chat ? undefined : budget} />}
                   </div>
                 )}
 
@@ -551,6 +558,7 @@ export const ChatStreamPane: React.FC = () => {
               {!stickToBottom && messages.length > 0 && (
                 <button
                   type="button"
+                  data-page="latest"
                   onClick={scrollToBottomNow}
                   className="pointer-events-auto inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-pop border border-line-strong gda-shadow text-[12px] text-fg-2 hover:text-fg transition-colors gda-pop-in"
                 >

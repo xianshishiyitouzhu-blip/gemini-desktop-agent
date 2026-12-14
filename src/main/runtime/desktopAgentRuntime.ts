@@ -34,6 +34,8 @@ import type {
   ArtifactCommentIntent,
   AutoCheckSettings,
   TaskBudget,
+  MessageCursor,
+  MessagePage,
   MemoryEntry,
   MemoryScope,
   MemorySettings,
@@ -408,9 +410,15 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
     return latest
   }
 
+  public async getMessagePage(conversationId: string, cursor: MessageCursor): Promise<MessagePage> {
+    return this.store.messagePage(conversationId, cursor)
+  }
+
   public async getConversationDetail(conversationId: string): Promise<{
     conversation: ConversationSummary
     messages: ChatMessageRecord[]
+    hasEarlierMessages: boolean
+    previousUserMessage?: ChatMessageRecord
     artifacts: ReturnType<SqliteStore['listArtifacts']>
     snapshots: ReturnType<SqliteStore['listSnapshots']>
     tasks: ReturnType<TerminalTaskManager['listTasks']>
@@ -431,9 +439,13 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
       ? (this.store.getSwarmSessionState(conv.swarmId) ?? undefined)
       : undefined
 
+    const page = this.store.messagePage(conversationId)
     return {
       conversation: conv,
-      messages: this.store.listMessages(conversationId),
+      messages: page.messages,
+      hasEarlierMessages: page.hasEarlier,
+      previousUserMessage: page.hasEarlier && !page.messages.some(m => m.role === 'user')
+        ? this.store.lastUserMessage(conversationId) : undefined,
       artifacts: this.store.listArtifacts(conversationId),
       snapshots: this.store.listSnapshots(conversationId),
       tasks: this.taskManager.listTasks(conversationId),
@@ -496,7 +508,7 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
     if (!conv) throw new Error(`Conversation "${conversationId}" not found.`)
     if (conv.mode === 'chat') throw new Error('普通聊天不使用工作区，请新建 Agent 任务。')
     if (conv.isolation) return conv
-    if (this.store.listMessages(conversationId).length > 0 || this.orchestrator.isConversationRunning(conversationId)) {
+    if (this.store.countMessages(conversationId) > 0 || this.orchestrator.isConversationRunning(conversationId)) {
       throw new Error('这个对话已经开始了，只有新对话能开在独立分支里。')
     }
     const branch = await this.allocateBranch(conversationId, conv.workspacePath)

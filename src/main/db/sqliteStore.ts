@@ -8,6 +8,8 @@ import type {
   AttachmentPayload,
   BoardMessageRecord,
   ChatMessageRecord,
+  MessageCursor,
+  MessagePage,
   ChecklistStep,
   ConversationIsolation,
   ConversationSummary,
@@ -27,6 +29,7 @@ import type {
 } from '@shared/index'
 import {
   AUTO_CHECK_MAX_FIX_ROUNDS,
+  MESSAGE_PAGE_SIZE,
   DEFAULT_AUTO_CHECK_SETTINGS,
   DEFAULT_EXECUTION_POLICY,
   DEFAULT_MEMORY_SETTINGS,
@@ -803,6 +806,44 @@ export class SqliteStore {
       )
       .all(`%${needle}%`, limit) as Array<Record<string, unknown>>
     return rows.map((r) => this.mapMessageRow(r))
+  }
+
+  public countMessages(conversationId: string): number {
+    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?').get(conversationId)!.n)
+  }
+
+  /** Only the requested slice crosses IPC. A cursor belongs to this conversation
+   * and uses the full stable ordering, including tied turns and timestamps. */
+  public messagePage(conversationId: string, cursor?: MessageCursor): MessagePage {
+    const total = this.countMessages(conversationId)
+    const last = Math.max(0, total - MESSAGE_PAGE_SIZE)
+    let offset = last
+    if (cursor !== undefined) {
+      if (!cursor || typeof cursor.id !== 'string' || cursor.id.length > 256 ||
+          !['older', 'newer', 'around'].includes(cursor.direction)) throw new Error('无效的消息位置。')
+      const anchor = this.db.prepare('SELECT turn_index, created_at, rowid AS seq FROM messages WHERE id = ? AND conversation_id = ?')
+        .get(cursor.id, conversationId)
+      if (!anchor) throw new Error('找不到此对话中的消息。')
+      const rank = this.db.prepare(
+        'SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ? AND (turn_index, created_at, rowid) < (?, ?, ?)'
+      ).get(conversationId, anchor.turn_index, anchor.created_at, anchor.seq)!
+      const at = cursor.direction === 'around' ? Math.floor(MESSAGE_PAGE_SIZE / 2)
+        : cursor.direction === 'older' ? MESSAGE_PAGE_SIZE - 8 : 7
+      offset = Math.max(0, Math.min(last, Number(rank.n) - at))
+    }
+    const rows = this.db.prepare(
+      'SELECT * FROM messages WHERE conversation_id = ? ORDER BY turn_index, created_at, rowid LIMIT ? OFFSET ?'
+    ).all(conversationId, MESSAGE_PAGE_SIZE, offset)
+    return { messages: rows.map(r => this.mapMessageRow(r)), hasEarlier: offset > 0, hasLater: offset < last }
+  }
+
+  /** Retry and ArrowUp still refer to the actual last user request, even
+   * following a very long autonomous run with no new user turns. */
+  public lastUserMessage(id: string): ChatMessageRecord | undefined {
+    const row = this.db.prepare(
+      "SELECT * FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY turn_index DESC, created_at DESC, rowid DESC LIMIT 1"
+    ).get(id)
+    return row && this.mapMessageRow(row)
   }
 
   public listMessages(conversationId: string): ChatMessageRecord[] {

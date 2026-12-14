@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { DEFAULT_WEB_MODEL } from '@shared/index'
+import { DEFAULT_WEB_MODEL, MESSAGE_PAGE_SIZE } from '@shared/index'
 import { RECHECK_AFTER_IDLE_MS } from '@shared/webAccount'
 import type {
   ActivitySnapshot,
@@ -232,6 +232,8 @@ export interface AgentWorkbenchState {
 
   // Active Conversation Detail
   messages: ChatMessageRecord[]
+  hasEarlierMessages: boolean
+  previousUserMessage?: ChatMessageRecord
   artifacts: ArtifactRecord[]
   selectedArtifactId: string | null
   unreadArtifactNotice: UnreadArtifactNotice | null
@@ -579,6 +581,8 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
   activeConversation: null,
 
   messages: [],
+  hasEarlierMessages: false,
+  previousUserMessage: undefined,
   artifacts: [],
   selectedArtifactId: null,
   unreadArtifactNotice: null,
@@ -1099,6 +1103,8 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
       currentModel: created.model,
       workspacePath: shownFolderOf(created, prev.workspacePath),
       messages: [],
+      hasEarlierMessages: false,
+      previousUserMessage: undefined,
       artifacts: [],
       selectedArtifactId: null,
       unreadArtifactNotice: null,
@@ -1227,6 +1233,8 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
         currentMode: detail.conversation.mode,
         currentModel: prev.draftModelsByConv[conversationId] ?? detail.conversation.model,
         messages: detail.messages,
+        hasEarlierMessages: !!detail.hasEarlierMessages,
+        previousUserMessage: detail.previousUserMessage,
         budgetByConv: { ...prev.budgetByConv, [conversationId]: detail.budget },
         artifacts: detail.artifacts,
         selectedArtifactId: latestArtifact?.id ?? null,
@@ -1289,6 +1297,8 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
             ...emptyComposer(),
             currentMode: 'normal' as const,
             messages: [],
+            hasEarlierMessages: false,
+            previousUserMessage: undefined,
             artifacts: [],
             selectedArtifactId: null,
             unreadArtifactNotice: null,
@@ -1344,8 +1354,8 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
   },
 
   jumpToMessage: async (conversationId, messageId) => {
-    set({ jumpToMessageId: messageId })
     if (get().activeConversationId !== conversationId) await get().selectConversation(conversationId)
+    if (get().activeConversationId === conversationId && !get().loadingDetail) set({ jumpToMessageId: messageId })
   },
 
   clearJumpToMessage: () => set({ jumpToMessageId: null }),
@@ -1585,7 +1595,7 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
     if (state.runningByConv[convId]) return
     if (needsWebLogin(state)) return
 
-    const lastUserMsg = [...state.messages].reverse().find((m) => m.role === 'user')
+    const lastUserMsg = [...state.messages].reverse().find((m) => m.role === 'user') ?? state.previousUserMessage
     if (!lastUserMsg) {
       if (state.composerDraft.trim() || state.pendingAttachments.length > 0) {
         await get().sendMessage()
@@ -2424,8 +2434,13 @@ export const useAgentStore = create<AgentWorkbenchState>((set, get) => ({
         const msg = event.message
         set((prev) => {
           if (prev.activeConversationId !== msg.conversationId) return prev
+          if (event.type === 'message:replaced' && prev.hasEarlierMessages && !prev.messages.some(m => m.id === msg.id)) return prev
+          const messages = upsertById(prev.messages, msg, (m) => m.id)
+          if (messages.length <= MESSAGE_PAGE_SIZE * 2) return { messages }
           return {
-            messages: upsertById(prev.messages, msg, (m) => m.id)
+            messages: messages.slice(-MESSAGE_PAGE_SIZE),
+            hasEarlierMessages: true,
+            previousUserMessage: messages.slice(0, -MESSAGE_PAGE_SIZE).reverse().find(m => m.role === 'user') ?? prev.previousUserMessage
           }
         })
         break

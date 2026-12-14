@@ -43,6 +43,7 @@ export const IPC_CHANNELS = {
   createConversation: 'gda:createConversation',
   selectWorkspaceFolder: 'gda:selectWorkspaceFolder',
   getConversationDetail: 'gda:getConversationDetail',
+  getMessagePage: 'gda:getMessagePage',
   deleteConversation: 'gda:deleteConversation',
   setConversationMode: 'gda:setConversationMode',
   startConversationBranch: 'gda:startConversationBranch',
@@ -232,6 +233,17 @@ export interface ChatMessageRecord {
   createdAt: string
 }
 
+export const MESSAGE_PAGE_SIZE = 80
+export interface MessageCursor {
+  id: string
+  direction: 'older' | 'newer' | 'around'
+}
+export interface MessagePage {
+  messages: ChatMessageRecord[]
+  hasEarlier: boolean
+  hasLater: boolean
+}
+
 export type AgentStreamEvent =
   | { type: 'run:budget'; conversationId: string; budget: TaskBudget }
   | { type: 'computer:changed'; state: ComputerState | null }
@@ -306,9 +318,12 @@ export interface DesktopAgentRendererApi {
     scratch?: boolean
   }): Promise<ConversationSummary>
   selectWorkspaceFolder(): Promise<string | null>
+  getMessagePage(conversationId: string, cursor: MessageCursor): Promise<MessagePage>
   getConversationDetail(conversationId: string): Promise<{
     conversation: ConversationSummary
     messages: ChatMessageRecord[]
+    hasEarlierMessages?: boolean
+    previousUserMessage?: ChatMessageRecord
     artifacts: ArtifactRecord[]
     snapshots: FileSnapshotRecord[]
     tasks: BackgroundTaskInfo[]

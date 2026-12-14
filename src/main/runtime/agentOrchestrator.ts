@@ -875,7 +875,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       agentName: 'system',
       role: 'system',
       content: `Context compacted into a fresh session checkpoint (new ATCP nonce: \`${result.newNonce}\`). Next turn will seamlessly hydrate into a clean Gemini Web chat.`,
-      turnIndex: this.deps.store.listMessages(conversationId).length,
+      turnIndex: this.deps.store.countMessages(conversationId),
       createdAt: new Date().toISOString()
     }
     this.deps.store.insertMessage(sysMsg)
@@ -983,8 +983,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     if (!chat) await this.applyLeadModelSwitch(opts.conversationId, nextMode, nextModel)
 
     const effectiveUserText = cleanText.trim() || opts.text.trim()
-    const existingMessages = this.deps.store.listMessages(opts.conversationId)
-    if (existingMessages.length === 0 && (nextTitle === 'New Conversation' || nextTitle === '新对话')) {
+    const existingCount = this.deps.store.countMessages(opts.conversationId)
+    if (existingCount === 0 && (nextTitle === 'New Conversation' || nextTitle === '新对话')) {
       nextTitle = effectiveUserText.slice(0, 48)
     }
 
@@ -1023,7 +1023,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       role: 'user',
       content: effectiveUserText,
       attachments: opts.attachments && opts.attachments.length > 0 ? opts.attachments : undefined,
-      turnIndex: existingMessages.length + (resetChat ? 2 : 1),
+      turnIndex: existingCount + (resetChat ? 2 : 1),
       createdAt: new Date().toISOString()
     }
     this.deps.store.insertMessage(userMsg)
@@ -1173,7 +1173,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         agentName: 'system',
         role: 'system',
         content: firstLine,
-        turnIndex: this.deps.store.listMessages(targetConversationId).length + 1,
+        turnIndex: this.deps.store.countMessages(targetConversationId) + 1,
         createdAt: new Date().toISOString()
       }
       this.deps.store.insertMessage(sysMsg)
@@ -3259,7 +3259,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       assistantMsgId = reuseMessage.id
       turnIndex = reuseMessage.turnIndex
     } else {
-      turnIndex = this.deps.store.listMessages(opts.conversationId).length + 1
+      turnIndex = this.deps.store.countMessages(opts.conversationId) + 1
       assistantMsgId = `msg_${randomUUID().slice(0, 12)}`
       const assistantMsg: ChatMessageRecord = {
         id: assistantMsgId,
@@ -3739,7 +3739,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       agentName: 'system',
       role: 'system',
       content,
-      turnIndex: this.deps.store.listMessages(conversationId).length + 1,
+      turnIndex: this.deps.store.countMessages(conversationId) + 1,
       createdAt: new Date().toISOString()
     }
     this.deps.store.insertMessage(msg)

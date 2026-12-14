@@ -121,7 +121,7 @@ export function openCheckCard(
     role: 'system',
     content: `${info.kind === 'page' ? '网页验收' : '自动检查'}：${info.command}`,
     toolCalls: [view],
-    turnIndex: deps.store.listMessages(conversationId).length + 1,
+    turnIndex: deps.store.countMessages(conversationId) + 1,
     createdAt: now
   }
   deps.store.insertMessage(msg)
@@ -161,7 +161,7 @@ export function postSystemNotice(
     agentName: 'system',
     role: 'system',
     content,
-    turnIndex: deps.store.listMessages(conversationId).length + 1,
+    turnIndex: deps.store.countMessages(conversationId) + 1,
     createdAt: new Date().toISOString()
   }
   deps.store.insertMessage(msg)

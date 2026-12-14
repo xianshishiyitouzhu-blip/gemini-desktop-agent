@@ -283,6 +283,7 @@ export const Composer: React.FC<ComposerProps> = ({ variant = 'dock' }) => {
   const activeConversationId = useAgentStore((s) => s.activeConversationId)
   const runningByConv = useAgentStore((s) => s.runningByConv)
   const messages = useAgentStore((s) => s.messages)
+  const previousUserMessage = useAgentStore((s) => s.previousUserMessage)
   const accounts = useAgentStore((s) => s.accounts)
   const checkingLoginIds = useAgentStore(s => s.checkingLoginIds)
   const checkingLogin = checkingLoginIds.length > 0
@@ -443,7 +444,7 @@ export const Composer: React.FC<ComposerProps> = ({ variant = 'dock' }) => {
 
     // Recall the last prompt when the composer is empty (shell-style history)
     if (e.key === 'ArrowUp' && !composerDraft && pendingAttachments.length === 0) {
-      const lastUser = [...messages].reverse().find((m) => m.role === 'user' && m.content.trim())
+      const lastUser = [...messages].reverse().find((m) => m.role === 'user' && m.content.trim()) ?? previousUserMessage
       if (lastUser) {
         e.preventDefault()
         setComposerDraft(lastUser.content)

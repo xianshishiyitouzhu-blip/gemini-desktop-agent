@@ -300,6 +300,9 @@ function registerIpcHandlers(
     return res.filePaths[0] ?? null
   })
 
+  ipcMain.handle(IPC_CHANNELS.getMessagePage, (_e, conversationId: string, cursor) =>
+    agentRuntime.getMessagePage(conversationId, cursor)
+  )
   ipcMain.handle(IPC_CHANNELS.getConversationDetail, (_e, conversationId: string) =>
     agentRuntime.getConversationDetail(conversationId)
   )

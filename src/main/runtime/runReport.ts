@@ -674,7 +674,7 @@ export class RunReporter {
       role: 'system',
       content: `${describeRunOutcome(info)}：${info.missingEvidence ? info.missingEvidence + '，未标为完成。' : ''}${summarizeRunReport(info)}`,
       toolCalls: [view],
-      turnIndex: this.deps.store.listMessages(conversationId).length + 1,
+      turnIndex: this.deps.store.countMessages(conversationId) + 1,
       createdAt: now
     }
     this.deps.store.insertMessage(msg)

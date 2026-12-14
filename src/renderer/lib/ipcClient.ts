@@ -131,6 +131,7 @@ const fallbackBrowserBridge: DesktopAgentRendererApi = {
     }
   },
   selectWorkspaceFolder: async () => null,
+  getMessagePage: async () => ({ messages: [], hasEarlier: false, hasLater: false }),
   getConversationDetail: async (conversationId) => {
     const now = new Date().toISOString()
     return {
