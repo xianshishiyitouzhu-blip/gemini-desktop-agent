@@ -1,3 +1,5 @@
+import { version as desktopVersion } from '../../package.json'
+import { CARE_ACTIONS, prepareProfile, profileCommand, ProfileError } from './db/profileCare'
 import { basename, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
@@ -59,6 +61,9 @@ let mainWindow: BrowserWindow | null = null
 let bridgeSuite: GeminiBridgeSuite | null = null
 let runtime: DesktopAgentRuntime | null = null
 let isQuitting = false
+const careSwitch = process.argv.find(arg => arg.startsWith('--gda-profile='))?.slice('--gda-profile='.length)
+const maintenance = CARE_ACTIONS.find(action => action === careSwitch)
+const stateDirectory = () => process.env.GDA_USER_DATA_DIR?.trim() || join(app.getPath('userData'), 'agent-data')
 const isSmokeTest = process.argv.includes('--smoke-test') || process.env.GDA_SMOKE_TEST === '1'
 
 /** Recent system notifications: one that is garbage-collected no longer reports clicks */
@@ -115,8 +120,7 @@ function bootstrapCoreServices(): {
   bridge: GeminiBridgeSuite
   agentRuntime: DesktopAgentRuntime
 } {
-  const dataDir =
-    process.env.GDA_USER_DATA_DIR?.trim() || join(app.getPath('userData'), 'agent-data')
+  const dataDir = stateDirectory()
   const dbPath = join(dataDir, 'gda_state.sqlite')
 
   // Bootstrap initial persisted accounts & policy from SQLite then close bootstrap connection
@@ -793,6 +797,17 @@ async function startDesktop(): Promise<void> {
   await app.whenReady()
   // Names the app in Windows notifications (and groups its windows on the taskbar)
   if (process.platform === 'win32') app.setAppUserModelId('Gemini Desktop Agent')
+  if (careSwitch !== undefined) {
+    if (!maintenance || (['restore-latest', 'restore-previous', 'rollback-interrupted'].includes(maintenance) &&
+        !process.argv.includes('--confirm'))) {
+      console.error('PROFILE_CONFIRMATION_REQUIRED')
+      app.exit(2)
+      return
+    }
+    app.exit(await profileCommand(stateDirectory(), maintenance, desktopVersion))
+    return
+  }
+  await prepareProfile(stateDirectory(), desktopVersion)
   const services = bootstrapCoreServices()
   bridgeSuite = services.bridge
   runtime = services.agentRuntime
@@ -821,10 +836,11 @@ async function startDesktop(): Promise<void> {
 // One owner per Chromium profile. In particular a second double-click must not boot a second
 // scheduler, attach to the same Gemini page, or open the same SQLite database.
 if (!app.requestSingleInstanceLock()) {
-  app.exit(isSmokeTest ? 1 : 0)
+  if (careSwitch !== undefined) console.error('PROFILE_BUSY Close the desktop application before running maintenance.')
+  app.exit(careSwitch !== undefined ? 2 : isSmokeTest ? 1 : 0)
 } else {
   app.on('second-instance', (_event, args) => {
-    if (args.includes('--gda-resume-goal')) return
+    if (args.includes('--gda-resume-goal') || args.some(arg => arg.startsWith('--gda-profile='))) return
     const win = mainWindow
     if (!win || win.isDestroyed() || isQuitting || isSmokeTest) return
     if (win.isMinimized()) win.restore()
@@ -832,10 +848,18 @@ if (!app.requestSingleInstanceLock()) {
     win.focus()
   })
   void startDesktop().catch(async (err: unknown) => {
-    console.error('DESKTOP_START_FAILED:', err)
-    if (!isSmokeTest) {
-      const detail = err instanceof Error ? err.message : String(err)
-      dialog.showErrorBox('Gemini Desktop Agent 启动失败', detail + '\n请关闭其他实例后运行 start-agent.bat。')
+    console.error('DESKTOP_START_FAILED:', err instanceof ProfileError ? err.message : 'INITIALIZATION_ERROR')
+    if (!isSmokeTest && careSwitch === undefined) {
+      const diagnostic = existsSync(join(__dirname, '../../../Start.cmd'))
+        ? 'Start.cmd --diagnose' : 'node scripts/desktop-session.cjs --diagnose'
+      const detail = err instanceof ProfileError ? (
+        err.code === 'busy' ? '资料库正被占用。请关闭其他实例后重试。' :
+        err.code === 'corrupt' ? '资料库未通过完整性检查，已保留原文件。' :
+        err.code === 'interrupted' ? '资料恢复曾意外中断，请先执行 --rollback-interrupted --confirm。' :
+        err.code === 'backup' ? '升级前备份失败。请检查磁盘空间和目录权限。' :
+        '未能安全打开资料库，已停止初始化。'
+      ) : '初始化失败。请确认已解压完整文件，并关闭其他实例。'
+      dialog.showErrorBox('Gemini Desktop Agent 启动失败', detail + '\n在程序目录运行：' + diagnostic)
     }
     await runtime?.shutdown().catch(() => {})
     bridgeSuite?.dispose()

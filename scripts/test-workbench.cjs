@@ -42,6 +42,15 @@ async function test() {
       /^gda-workbench-[a-zA-Z0-9]{6}$/.test(basename(work))) {
     rmSync(work, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 })
   }
+  if (portable && process.argv.includes('--with-profile')) {
+    console.log('PASS application files and isolated workbench. Checking desktop profile separately...')
+    const code = require('./desktop-session.cjs').profile('--diagnose')
+    if (code !== 0) {
+      console.error('PROFILE_CHECK_FAILED See README.txt. No automatic restore has been attempted.')
+      process.exitCode = code
+      return
+    }
+  }
   console.log('PASS ' + (portable ? 'Windows bundle' : 'source') + ': renderer, IPC, local database, TypeScript and MCP imports; no login')
 }
 test().catch(error => { console.error(error); process.exitCode = 1 })

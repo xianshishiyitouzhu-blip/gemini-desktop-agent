@@ -195,16 +195,27 @@ export class SqliteStore {
       mkdirSync(dirname(dbPath), { recursive: true })
     }
     this.db = new DatabaseSync(dbPath)
-    this.initPragmasAndSchema()
+    try {
+      this.initPragmasAndSchema()
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
   }
 
   private initPragmasAndSchema(): void {
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
+    `)
+    // DDL, compatibility columns and default policy are all-or-nothing.
+    this.transaction(() => this.installSchema())
+  }
 
+  private installSchema(): void {
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,

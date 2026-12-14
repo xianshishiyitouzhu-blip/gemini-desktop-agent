@@ -122,10 +122,34 @@ function start() {
   child.once('exit', () => { if (!launched) process.exitCode = 1 })
 }
 
-module.exports = { interrupted, hasTicket, runSession }
+function profile(raw, confirm) {
+  const allowed = ['--diagnose', '--read-only', '--export-diagnostics', '--backup', '--restore-latest',
+    '--restore-previous', '--rollback-interrupted']
+  if (!allowed.includes(raw)) return 2
+  const changesProfile = ['--restore-latest', '--restore-previous', '--rollback-interrupted'].includes(raw)
+  if (changesProfile && confirm !== '--confirm') {
+    console.error('PROFILE_CONFIRMATION_REQUIRED Close the desktop, then add --confirm to restore. Current files will be retained.')
+    return 2
+  }
+  if (portable) require('./portable-integrity.cjs').verify(root)
+  const exe = portable ? path.join(root, 'runtime', 'electron.exe') : require('electron')
+  const env = { ...process.env }
+  for (const key of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'NODE_OPTIONS', 'NODE_PATH', 'GDA_SMOKE_TEST', 'GDA_MOCK_TRANSPORT']) delete env[key]
+  if (!env.APPDATA || !path.isAbsolute(env.APPDATA)) return 2
+  const userData = path.join(env.APPDATA, 'GeminiDesktopAgent')
+  const args = [path.join(root, 'out', 'main', 'index.cjs'), '--user-data-dir=' + userData, '--gda-profile=' + raw.slice(2)]
+  if (changesProfile) args.push('--confirm')
+  const run = spawnSync(exe, args, { env, cwd: root, windowsHide: true, encoding: 'utf8', timeout: 180000 })
+  const lines = [run.stdout, run.stderr].join('\n').split(/\r?\n/).filter(line => /^PROFILE_[A-Z_-]+(?: |$)/.test(line))
+  for (const line of lines) console.log(line)
+  if (!lines.length || run.error) console.error('PROFILE_MAINTENANCE_FAILED')
+  return lines.length && !run.error && run.status === 0 ? 0 : 2
+}
+
+module.exports = { interrupted, hasTicket, runSession, profile }
 if (require.main === module) {
   if (process.argv.length === 2) start()
   else if (process.argv[2] === '--watch' && process.connected) {
     watch().catch(() => { process.exitCode = 1 })
-  } else process.exitCode = 1
+  } else process.exitCode = profile(process.argv[2], process.argv[3])
 }

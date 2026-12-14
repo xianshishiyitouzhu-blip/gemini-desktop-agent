@@ -124,7 +124,8 @@ write(join(bundle, 'THIRD-PARTY-NOTICES.txt'), 'Electron and Chromium: app/runti
   notices.sort().join('\n\n----------------------------------------\n\n') + '\n')
 write(join(app, 'runtime.sha256'), portableDigest(app) + '\n')
 const smoke = spawnSync(cmd, ['/d', '/c', 'Start.cmd --self-test'], {
-  cwd: bundle, encoding: 'utf8', windowsHide: true, timeout: 90000
+  cwd: bundle, encoding: 'utf8', windowsHide: true, timeout: 120000,
+  env: { ...process.env, APPDATA: join(staging, 'check-home'), LOCALAPPDATA: join(staging, 'check-local') }
 })
 if (smoke.error) throw smoke.error
 assert(smoke.status === 0 && smoke.stdout.includes('PASS Windows bundle:'),
