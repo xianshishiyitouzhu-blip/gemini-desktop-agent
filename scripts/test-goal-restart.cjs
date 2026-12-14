@@ -13,7 +13,9 @@ const stage = fs.mkdtempSync(path.join(fs.realpathSync.native(fixtures), 'goal-e
 const entry = path.join(stage, 'exit.cjs')
 const esbuild = require(require.resolve('esbuild', { paths: [require.resolve('vite')] }))
 esbuild.buildSync({
-  absWorkingDir: root, entryPoints: { exit: 'tests/offline_goal_restart.ts', render: 'tests/offline_parked_goal.ts' }, tsconfig: 'tsconfig.json',
+  absWorkingDir: root, entryPoints: {
+    exit: 'tests/offline_goal_restart.ts', render: 'tests/offline_parked_goal.ts', history: 'tests/offline_transcript.ts'
+  }, tsconfig: 'tsconfig.json',
   bundle: true, platform: 'node', format: 'cjs', target: 'node22', outdir: stage, outExtension: { '.js': '.cjs' },
   loader: { '.cs': 'text' }, logLevel: 'error',
   external: ['electron', '@modelcontextprotocol/sdk', 'typescript', 'bufferutil', 'utf-8-validate']
@@ -28,6 +30,15 @@ if (process.platform === 'win32') {
   ], { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 40000 })
   assert.equal(result.status, 0, 'parked render: ' + (result.error || result.signal || result.status))
 }
+function verifyHistory() {
+  const profile = path.join(stage, 'profile')
+  fs.mkdirSync(profile)
+  const result = spawnSync(require('electron'), [
+    path.join(stage, 'history.cjs'), '--user-data-dir=' + profile, '--offline-history'
+  ], { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 60000 })
+  assert.equal(result.status, 0, 'history: ' + (result.error || result.signal || result.status))
+}
+
 async function verifySession(kind) {
   const dir = path.join(stage, kind)
   fs.mkdirSync(dir)
@@ -37,11 +48,12 @@ async function verifySession(kind) {
     fs.mkdirSync(profile)
     phases.push(phase)
     const child = spawn(require('electron'), [entry, '--user-data-dir=' + profile, '--offline-goal-exit', kind, phase], {
-      env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 45_000
+      env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 70_000
     })
     if (phase === 'start') child.once('exit', code => {
       assert.equal(code, kind === 'stop' ? 0 : 74)
       if (kind === 'changed') fs.writeFileSync(path.join(dir, 'ws', 'first.txt'), 'manual edit')
+      if (kind === 'changed-suite') fs.appendFileSync(path.join(dir, 'ws', 'proof.test.cjs'), '\n// manual edit')
     })
     return child
   }
@@ -59,7 +71,7 @@ async function verifySession(kind) {
     launch: retry => start(retry ? 'recover' : 'start'),
     unchanged: () => true
   })
-  const restarted = ['confirmed', 'changed'].includes(kind)
+  const restarted = ['confirmed', 'changed', 'checked', 'changed-suite', 'delayed'].includes(kind)
   assert.equal(result.code, kind === 'ambiguous' ? 74 : 0)
   assert.deepEqual(phases, restarted ? ['start', 'recover'] : ['start'])
   if (!restarted) await manual('recover')
@@ -67,6 +79,7 @@ async function verifySession(kind) {
   console.log('PASS Electron restart: ' + kind + '; automatic reopen=' + restarted)
 }
 async function main() {
-  for (const kind of ['confirmed', 'ambiguous', 'changed', 'stop']) await verifySession(kind)
+  verifyHistory()
+  for (const kind of ['confirmed', 'ambiguous', 'changed', 'stop', 'checked', 'changed-suite', 'delayed']) await verifySession(kind)
 }
 main().catch(err => { console.error(err); process.exitCode = 1 })

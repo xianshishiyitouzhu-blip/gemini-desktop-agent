@@ -9,7 +9,7 @@ import type { RawStreamChunk } from '@shared/index'
 async function probe() {
   assert(process.argv.includes('--offline-goal-exit'))
   const [kind, phase] = process.argv.slice(-2)
-  assert(kind && ['confirmed', 'ambiguous', 'changed', 'stop'].includes(kind))
+  assert(kind && ['confirmed', 'ambiguous', 'changed', 'stop', 'checked', 'changed-suite', 'delayed'].includes(kind))
   assert(phase && ['start', 'recover', 'reopen'].includes(phase))
   const dir = join(__dirname, kind)
   await app.whenReady()
@@ -26,6 +26,8 @@ async function probe() {
     dataDir: join(dir, 'state'), defaultWorkspacePath: ws, customHomeDir: dir,
     transport: bridge.transport, browserController: bridge.browserController, transportRetryDelayMs: 5
   })
+  const checked = ['checked', 'changed-suite'].includes(kind)
+  const resumes = ['confirmed', 'checked', 'delayed'].includes(kind)
   const ref = join(dir, 'conversation.txt')
   const id = phase === 'start'
     ? (await runtime.createConversation({ mode: 'goal', workspacePath: ws, model: '4-neon@low' })).id
@@ -41,6 +43,12 @@ async function probe() {
     const row = runtime.store.db.prepare('SELECT owner_pid, goal_resume FROM lead_checkpoints').get()!
     assert.equal(row.owner_pid, process.pid)
     assert.equal(!!row.goal_resume, kind !== 'ambiguous')
+    if (checked) {
+      const tasks = runtime.taskManager.listTasks(id)
+      assert.equal(tasks.length, 1)
+      assert.equal(tasks[0]!.exitCode, 0)
+      assert.equal(tasks[0]!.sandboxed, true)
+    }
     if (kind === 'stop') {
       abortRequested = true
       await runtime.abortConversation(id)
@@ -61,16 +69,39 @@ async function probe() {
     }
     if (phase === 'start') {
       if (outbound.length === 1) return call('write_file', { Path: 'first.txt', Content: 'one write' })
+      if (checked && outbound.length === 2) return call('run_command', {
+        Cwd: '.', CommandLine: 'node --test proof.test.cjs', WaitMsBeforeAsync: 30000
+      })
       return interrupt()
     }
     if (outbound.length === 1) return call('read_file', { Path: 'first.txt' })
     if (outbound.length === 2) return call('write_file', { Path: 'second.txt', Content: 'resumed' })
     return answer('Both files are ready.')
   })
-  const shouldRun = phase === 'recover' && kind === 'confirmed'
+  const shouldRun = phase === 'recover' && resumes
   if (phase === 'start') {
     writeFileSync(ref, id, { flag: 'wx' })
-    await runtime.sendUserMessage({ conversationId: id, text: 'Create two files. SyntheticSingleRequest.' })
+    if (checked) writeFileSync(join(ws, 'proof.test.cjs'),
+      "require('node:test')('first write',()=>require('node:assert/strict').equal(require('node:fs').readFileSync('first.txt','utf8'),'one write'))", { flag: 'wx' })
+    const text = 'Budget: 6 sends, 20 minutes\nCreate two files. SyntheticSingleRequest.' +
+      (checked ? ' Run node --test proof.test.cjs after the first write.' : '')
+    await runtime.sendUserMessage({ conversationId: id, text })
+  } else if (phase === 'recover' && kind === 'delayed') {
+    let authCalls = 0
+    let original: string | undefined
+    bridge.transport.confirmGoalAccount = async account => {
+      original = account
+      return ++authCalls > 1
+    }
+    await runtime.orchestrator.resumeInterruptedGoals()
+    assert(original)
+    assert.equal(authCalls, 1)
+    assert.equal(outbound.length, 0)
+    runtime.orchestrator.onGoalAccountReady(original + '-other')
+    assert.equal(authCalls, 1)
+    runtime.orchestrator.onGoalAccountReady(original)
+    runtime.orchestrator.onGoalAccountReady(original)
+    assert.equal(authCalls, 2)
   } else {
     await runtime.orchestrator.resumeInterruptedGoals()
   }
@@ -90,12 +121,24 @@ async function probe() {
       assert.doesNotMatch(outbound[0]!, /SyntheticSingleRequest|one write|<ag:results:/)
     }
     assert.equal(readFileSync(join(ws, 'first.txt'), 'utf8'), kind === 'changed' ? 'manual edit' : 'one write')
-    assert.equal(existsSync(join(ws, 'second.txt')), kind === 'confirmed')
-    if (kind === 'confirmed') assert.equal(readFileSync(join(ws, 'second.txt'), 'utf8'), 'resumed')
+    assert.equal(existsSync(join(ws, 'second.txt')), resumes)
+    if (resumes) assert.equal(readFileSync(join(ws, 'second.txt'), 'utf8'), 'resumed')
     const messages = runtime.store.listMessages(id)
     assert.equal(messages.filter(m => m.role === 'user').length, 1)
     assert.equal(messages.flatMap(m => m.toolCalls ?? []).filter(c => c.name === 'write_file').length,
-      kind === 'confirmed' ? 2 : 1)
+      resumes ? 2 : 1)
+    const calls = messages.flatMap(m => m.toolCalls ?? [])
+    assert.equal(calls.filter(t => t.name === 'run_command').length, checked ? 1 : 0)
+    if (shouldRun) {
+      const report = calls.find(t => t.runReport)?.runReport
+      assert.equal(report?.budget?.webSends, checked ? 6 : 5)
+      assert.equal(report?.budget?.maxWebSends, 6)
+      if (checked) {
+        assert.equal(report?.verification, 'verified')
+        assert.equal(report?.commands.length, 1)
+        assert.equal(report?.commands[0]?.exitCode, 0)
+      }
+    }
   }
   await runtime.shutdown()
   bridge.dispose()
