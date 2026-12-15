@@ -2,9 +2,13 @@
 
 **在 Windows 上，用自己的 Gemini 网页会话完成本地项目任务。** 选择一个文件夹，说明想要的结果，让 Agent 读文件、修改代码、运行测试，再核对改动和执行结果。只想聊天时，开普通聊天即可。
 
-[下载 Windows x64 免安装版](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/download/v1.0.0-beta.2/Gemini-Desktop-Agent-1.0.0-beta.2-win-x64.zip) · [发行说明与校验](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/tag/v1.0.0-beta.2) · [使用手册](docs/USER-GUIDE.md) · [备份与更新](docs/MAINTENANCE.md) · [源码构建](docs/DEVELOPMENT.md) · [English](#english)
+[下载 Windows x64 免安装版](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/download/v1.0.0-beta.3/Gemini-Desktop-Agent-1.0.0-beta.3-win-x64.zip) · [发行说明与校验](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/tag/v1.0.0-beta.3) · [使用手册](docs/USER-GUIDE.md) · [备份与更新](docs/MAINTENANCE.md) · [源码构建](docs/DEVELOPMENT.md) · [English](#english)
 
-**公开测试版 · v1.0.0-beta.2**　这是非官方项目，与 Google 无隶属关系。它操作登录后的网页，不是 Gemini API，也不包含账号或额度。需要网络和可用的 Gemini 网页账号。网页调整、模型变更、验证和用量限制都可能影响任务。
+**公开测试版 · v1.0.0-beta.3**　这是非官方项目，与 Google 无隶属关系。它操作登录后的网页，不是 Gemini API，也不包含账号或额度。需要网络和可用的 Gemini 网页账号。网页调整、模型变更、验证和用量限制都可能影响任务。
+
+**Beta 3 更新**：修复实况面板收起时重启后卡在账号核对、关窗后再次打不开，以及最后一次改动后漏跑指定测试的问题。[真实 Low 档中断实测与限制](docs/VALIDATION.md) · [全部改动](CHANGELOG.md)
+
+**从 Beta 2 升级**：先退出旧版，打开旧目录中的 `Maintenance.cmd`，按 **3** 备份会话数据库，再按 **D** 下载并校验新版。把新 ZIP 完整解压到另一目录，保留旧目录。项目文件和登录状态不在数据库备份内。
 
 ![独立测试资料中的工作台：左侧选择聊天或项目，右侧选择目标目录、模型和任务](docs/workbench.png)
 
@@ -12,7 +16,7 @@
 
 ## 第一次使用
 
-1. 在 [Releases](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/tag/v1.0.0-beta.2) 下载 **`Gemini-Desktop-Agent-1.0.0-beta.2-win-x64.zip`**，不是 GitHub 自动生成的 Source code。请对照发行页的 SHA-256。新版提供可独立校验的签名清单，不是 Windows 应用代码签名。
+1. 在 [Releases](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/tag/v1.0.0-beta.3) 下载 **`Gemini-Desktop-Agent-1.0.0-beta.3-win-x64.zip`**，不是 GitHub 自动生成的 Source code。请对照发行页的 SHA-256。新版提供可独立校验的签名清单，不是 Windows 应用代码签名。
 2. 把整个 ZIP 解压到一个新目录，双击 **`Start.cmd`**。启动器会先检查文件。运行桌面应用不需要另外安装 Node.js 或 pnpm；要构建自己的项目，仍需该项目所用的开发工具。
 3. 在左侧 **实况 Gemini Web** 登录自己的账号，等到「就绪」。需要时用左下角账号里的「系统 Chrome 登录」。模型和思考档位以你账号的网页选择为准。
 4. 按 **Ctrl+N** 选择一个空目录或可丢弃的项目副本。首次建议选「严格」审批，保留命令沙箱。试试下面的例子：
@@ -50,6 +54,6 @@
 
 ## English
 
-**Unofficial Windows desktop agent for Gemini Web.** [Download the Windows x64 ZIP](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/download/v1.0.0-beta.2/Gemini-Desktop-Agent-1.0.0-beta.2-win-x64.zip), extract the entire folder and run `Start.cmd`. The UI is primarily in Chinese. No separate Node.js installation is needed for the desktop client. Sign in with your own Gemini account. **Ctrl+Shift+N** opens a plain chat; **Ctrl+N** opens a project. Start a multi-step task with `/goal`.
+**Unofficial Windows desktop agent for Gemini Web.** [Download the Windows x64 ZIP](https://github.com/xianshishiyitouzhu-blip/gemini-desktop-agent/releases/download/v1.0.0-beta.3/Gemini-Desktop-Agent-1.0.0-beta.3-win-x64.zip), extract the entire folder and run `Start.cmd`. The UI is primarily in Chinese. No separate Node.js installation is needed for the desktop client. Sign in with your own Gemini account. **Ctrl+Shift+N** opens a plain chat; **Ctrl+N** opens a project. Start a multi-step task with `/goal`.
 
 This is a public beta, not a Google product. Web changes and account limits can interrupt tasks. Use disposable workspaces first: files and tool output may be sent to Gemini. Recovery is bounded and will pause if the previous submission or local state is uncertain. Close the client and open `Maintenance.cmd` to diagnose the installation, back up local state or check for a signed update. The update tool stages a ZIP only; it never installs a release automatically. A first line such as `Budget: 8 sends, 20 minutes` can reduce the task budget. See [security](SECURITY.md) and [local use terms](LICENSE.md).
