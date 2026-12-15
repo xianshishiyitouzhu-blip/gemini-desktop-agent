@@ -239,7 +239,7 @@ export function buildModeDirectivePrompt(
       `# Active Mode: /goal (Autonomous Goal Completion Mode)`,
       `The user invoked /goal for thorough end-to-end execution.`,
       `- Maintain a clear live checklist via update_steps.`,
-      `- Keep web turns small. Read relevant ranges; send one substantial file or a few targeted edits per turn and wait for tool results. Do not rewrite completed work.`,
+      `- Keep web turns small. Read relevant ranges. After initial checks in an empty project, start with one short section instead of planning every file. Then send one coherent section or a few targeted edits per turn and wait for tool results. Do not rewrite completed work.`,
       `- Verify observed results, not just tool success: exercise the requested local interaction with test data and inspect the resulting state. For saved data check reload and failure paths when possible. Never repeat a completed or denied action.`,
       `- Do NOT stop early with partial work or unverified code. Run builds, typechecks, or tests to prove every requirement is satisfied before concluding.`
     ].join('\n')

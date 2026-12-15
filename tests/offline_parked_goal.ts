@@ -8,7 +8,8 @@ import { createGeminiBridgeSuite } from '@main/bridge'
 async function test() {
   assert(process.argv.includes('--offline-parked-goal'))
   await app.whenReady()
-  assert.equal(resolve(app.getPath('userData')), join(__dirname, 'parked'))
+  const compact = process.argv.includes('--compact-home')
+  assert.equal(resolve(app.getPath('userData')), join(__dirname, compact ? 'compact' : 'parked'))
   const win = new BrowserWindow({ show: false, width: 468, height: 790 })
   let shown = false
   win.on('show', () => { shown = true })
@@ -22,14 +23,18 @@ async function test() {
   // An account control and an editor can be present even when layout never
   // advances past the first animation frame. Only mount the picker after three.
   const html = `<!doctype html><meta charset="utf-8"><title>waiting</title>
-    <button aria-label="Google 账号：测试">A</button>
+    <button id="account" aria-label="Google 账号：测试">A</button>
     <button id="mode" aria-haspopup="menu" hidden>Gemini Neon Low</button>
     <main><div class="input-area"><textarea aria-label="问问 Gemini"></textarea></div></main>
     <script>
+      const requiresDesktop = ${compact} && location.href === '${home}'
+      const badge = document.getElementById('account')
+      if (requiresDesktop) badge.removeAttribute('aria-label')
       let frames = 0
       function draw() {
         if (++frames < 3) { requestAnimationFrame(draw); return }
         document.getElementById('mode').hidden = false
+        if (requiresDesktop && innerWidth >= 1024) badge.setAttribute('aria-label', 'Google 账号：测试')
         document.title = 'painted'
       }
       requestAnimationFrame(draw)
@@ -50,6 +55,7 @@ async function test() {
         v.webContents.getURL() === url) as WebContentsView | undefined
       if (view && view.webContents.getTitle() === 'painted') {
         assert(view.getBounds().x + view.getBounds().width < 0)
+        if (compact && url === home) assert(view.getBounds().width >= 1024)
         assert(!view.webContents.isBeingCaptured())
         return
       }
@@ -70,7 +76,8 @@ async function test() {
     assert.deepEqual(pages, [home, chat])
     assert(!shown && !win.isVisible())
     await bridge.transport.releaseSession(lease.slotId, true)
-    console.log('PASS Electron parked goal: home + bound chat painted and Low verified, no drawer, no submit')
+    console.log(compact ? 'PASS cold account: badge gated on desktop layout and a real frame, verified parked home, same tab, no submit' :
+      'PASS Electron parked goal: home + bound chat painted and Low verified, no drawer, no submit')
   } finally {
     bridge.dispose()
     if (!win.isDestroyed()) win.destroy()

@@ -21,7 +21,7 @@ if (!process.versions.electron) {
   delete env.ELECTRON_RUN_AS_NODE
   delete env.ELECTRON_RENDERER_URL
   const run = spawnSync(require('electron'), [__filename, '--user-data-dir=' + profile, '--offline-fixture'], {
-    cwd: root, stdio: 'inherit', windowsHide: true, timeout: 95_000, env
+    cwd: root, stdio: 'inherit', windowsHide: true, timeout: 130_000, env
   })
   if (run.error) throw run.error
   process.exitCode = run.status ?? 1
@@ -93,6 +93,32 @@ function fixture() {
     response.textContent = '正在分析'
     $('messages').append(q, response)
     history.pushState({}, '', '/app/abcd1234')
+    if (stats.stall) {
+      response.textContent = ''
+      const stop = document.createElement('button')
+      stop.id = 'busy'
+      stop.setAttribute('aria-label', '停止回答')
+      stop.textContent = 'Stop'
+      stop.onclick = () => {
+        stats.stops++
+        stop.remove()
+        const marker = '你已让系统停止这条回答'
+        if (['late-output', 'after-marker', 'footer'].includes(stats.stall)) {
+          if (stats.stall === 'late-output') response.textContent = '<ag:call:unclosed'
+          if (stats.stall === 'after-marker') setTimeout(() => { response.textContent = 'Partial output' }, 50)
+          const note = document.createElement('div')
+          note.className = 'stopped-response'
+          note.textContent = marker
+          response.after(note)
+        } else if (stats.stall === 'quoted-stop') {
+          const code = document.createElement('code')
+          code.textContent = marker
+          response.append(code)
+        } else if (stats.stall !== 'unconfirmed') response.textContent = marker
+      }
+      $('send').after(stop)
+      return
+    }
     setTimeout(() => { response.textContent = '743' }, 2800)
   }
   document.addEventListener('keydown', event => {
@@ -296,6 +322,39 @@ async function test({ ipcMain, session, WebContentsView }) {
     assert.deepEqual(await js('stats.sent'), [send.text])
     assert.equal(pages, 1)
     console.log('PASS exactly one send, binding and revised DOM reply: 743')
+    // A networkless stalled turn, not a fabricated delivery response. The
+    // production preload must prove identity, ownership and stop in the DOM.
+    await js('stats.stops = 0; stats.receiptDelay = 0')
+    async function stalled(kind) {
+      await js('stats.stall = ' + JSON.stringify(kind) + '; editor.value = ""; document.querySelector("#busy")?.remove()')
+      const ready = await request('switch_model', { ...low, ...bound })
+      assert(ready.ok, ready.error)
+      const token = 'stall-' + kind
+      const posted = await request('submit_prompt', { ...send, ...bound, turnToken:token, watchIdleGoal:true,
+        expectedModel:low.model, text:'Local result ' + kind + '\nNext local step.' })
+      assert(posted.ok, posted.error)
+      const before = await js('stats.stops')
+      const stop = (id=token) => request('stop_generation', { expectedTarget:bound.expectedTarget, idleGoalToken:id })
+      if (kind === 'other') assert(!(await stop('a-different-submission')).stoppedIdleGoal)
+      if (kind === 'manual') await js('document.querySelector("#busy").click()')
+      if (kind === 'draft') await js('editor.value="another draft"')
+      if (kind === 'moved') await js('history.replaceState({}, "", "/app/other1234")')
+      if (kind === 'different') await js('document.querySelectorAll("user-query").item(stats.sent.length-1).textContent="another prompt"')
+      if (kind === 'old-marker') await js('messages.insertAdjacentHTML("beforeend", "<div class=stopped-response>You stopped this response</div>")')
+      if (kind === 'partial') await js('messages.lastElementChild.textContent="<ag:call:unclosed"')
+      const result = await stop()
+      const clean = kind === 'other' || kind === 'footer'
+      assert.equal(result.stoppedIdleGoal, clean ? token : undefined, kind + ': proof')
+      const clicks = await js('stats.stops')-before
+      assert.equal(clicks, ['manual','other','unconfirmed','late-output','quoted-stop','after-marker','footer'].includes(kind) ? 1 : 0, kind + ': stop clicks; '+(result.error||''))
+      if (kind === 'draft') assert.equal(await js('editor.value'), 'another draft')
+      if (kind === 'moved') await js('history.replaceState({}, "", "/app/abcd1234")')
+      if (clean) assert(!(await stop()).stoppedIdleGoal)
+    }
+    for (const kind of ['different','draft','partial','moved','manual','unconfirmed','other','late-output','quoted-stop','after-marker','old-marker','footer']) await stalled(kind)
+    assert.equal(await js('stats.sent.length'), 13)
+    assert.equal(pages, 1)
+    console.log('PASS silent goal: exact posted turn and observed stop; stale, draft, changed chat, partial, late output, quoted marker and manual stop excluded')
   } finally {
     wc.close()
     partition.protocol.unhandle('https')

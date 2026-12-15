@@ -18,6 +18,7 @@ import { createGeminiBridgeSuite, type MockTurnResponder } from '@main/bridge'
 import { GEMINI_PAGE_ERROR } from '@shared/composerGuard'
 import { LOGIN_NEEDED, LOGIN_UNCONFIRMED } from '@shared/webAccount'
 import { DesktopAgentRuntime } from '@main/runtime'
+import { taskRequirements } from '@main/runtime/completion'
 
 /** Near-zero pacing so multi-turn runs stay fast (the default policy waits ~1-2s per turn) */
 const FAST_POLICY = {
@@ -98,7 +99,8 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
 
   function setup(
     responder: MockTurnResponder,
-    runtimeOpts: { maxReactIterationsPerRun?: number; transportRetryDelayMs?: number } = {},
+    runtimeOpts: Pick<ConstructorParameters<typeof DesktopAgentRuntime>[0],
+      'maxReactIterationsPerRun' | 'transportRetryDelayMs' | 'accountPoolAdapter'> = {},
     existingRoot?: string
   ) {
     const root = existingRoot ?? mkdtempSync(join(tmpdir(), 'gda-longrun-'))
@@ -138,19 +140,42 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     'off', 'signed-out', 'other-chat', 'deadline', 'expired', 'tampered', 'owner-alive',
     'clean-exit', 'partial-tool', 'split-tool', 'before-receipt', 'no-write', 'manual', 'old-schema',
     'after-plan', 'duplicate-edit', 'first-section', 'restart-budget', 'empty-budget', 'tampered-budget', 'late-auth', 'late-stop', 'late-change', 'late-event',
-    'passed-test', 'duplicate-test', 'replaced-test', 'tampered-test', 'not-test'
+    'passed-test', 'duplicate-test', 'replaced-test', 'tampered-test', 'not-test',
+    'start-version', 'start-long-version', 'tampered-version', 'fake-version', 'start-script', 'restored-slice', 'restored-idle',
+    'slot-repaired', 'slot-double', 'slot-changed', 'slot-removed', 'slot-mixed', 'slot-non-edit',
+    'slot-not-fixed', 'slot-pending', 'slot-executed-error', 'slot-args-error'
   ] as const)('goal restart: %s', async scenario => {
     // Save an independent SQLite image between two real stream chunks. No app files or
     // sessions are shared with the test. Exercise production schema, PID and auth checks.
     let count = 0
     const testScenario = ['passed-test', 'duplicate-test', 'replaced-test', 'tampered-test', 'not-test'].includes(scenario)
-    if (testScenario && process.platform !== 'win32') return
+    const preflight = ['start-version', 'start-long-version', 'tampered-version', 'fake-version', 'start-script'].includes(scenario)
+    const slotCase = scenario.startsWith('slot-')
+    const commitTurn = preflight ? 2 : slotCase ? (scenario === 'slot-double' ? 3 : 2) : 1
+    if ((preflight || testScenario) && process.platform !== 'win32') return
     let saved = false
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
     const first = setup(({ text }) => {
       const nonce = nonceOf(text)
-      if (++count === 1) {
+      count++
+      if (preflight && count === 1) return reply(batch(nonce,
+        toolCall(nonce, 'ls', 'list_dir', '{"Directory":"."}'),
+        toolCall(nonce, 'version', 'run_command', JSON.stringify({
+          CommandLine: scenario === 'start-long-version' ? 'node --version' :
+            scenario === 'start-script' ? 'node describe.cjs' : 'node -v',
+          WaitMsBeforeAsync: 30000, toolSummary: 'Inspect runtime'
+        }))))
+      if (slotCase && count < commitTurn) {
+        // A real dropped write created a persistent error card. It must not count
+        // as dispatched, a file edit, a successful check or progress of any kind.
+        const name = scenario === 'slot-non-edit' ? 'run_command' : scenario === 'slot-not-fixed' ? 'edit_file' : 'write_file'
+        const args = scenario === 'slot-args-error' ? '{broken' : scenario === 'slot-executed-error'
+          ? '{"Path":"","Content":"NOT EXECUTED"}' : '{"Path":"one.js","Content":"$slot:s0"}'
+        return reply(batch(nonce, toolCall(nonce, 'retry', name, args), ...(scenario === 'slot-mixed'
+          ? [toolCall(nonce, 'other', 'list_dir', '{"Directory":"."}')] : [])))
+      }
+      if (count === commitTurn) {
         if (scenario === 'after-plan') return reply(batch(nonce,
           toolCall(nonce, 'plan', 'update_steps',
             '{"steps":[{"title":"Begin","status":"in_progress"},{"title":"Build","status":"pending"}]}'),
@@ -158,10 +183,16 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
         const op = scenario === 'no-write'
           ? toolCall(nonce, 'look', 'list_dir', '{"Directory":"."}')
           : toolCall(nonce, 'save', 'write_file', '{"Path":"one.js","Content":"// committed once"}')
+        if (scenario.startsWith('restored-')) return reply(batch(nonce, toolCall(nonce, 'plan', 'update_steps',
+          '{"steps":[{"title":"Begin","status":"in_progress"},{"title":"Finish","status":"pending"}]}'), op))
         if (scenario === 'first-section') return reply(batch(nonce, op,
           toolCall(nonce, 'append', 'write_file', '{"Path":"one.js","Content":" + second","Append":true}')))
         return reply(batch(nonce, op))
       }
+      if (scenario === 'slot-pending' && count === 3) return reply(batch(nonce,
+        toolCall(nonce, 'later', 'write_file', '{"Path":"more.js","Content":"$slot:bad"}')))
+      if (scenario === 'slot-pending' && count === 4) return reply(batch(nonce,
+        toolCall(nonce, 'inspect', 'read_file', '{"Path":"one.js"}')))
       if (testScenario && count === 2) {
         return reply(batch(nonce, toolCall(nonce, 'sandbox', 'run_command', JSON.stringify({
           Cwd: '.', CommandLine: scenario === 'not-test' ? 'node -v' : 'node --test proof.test.cjs',
@@ -186,6 +217,11 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     if (scenario.includes('-budget')) await first.runtime.updateAutoCheckSettings({ maxWebSends: scenario === 'empty-budget' ? 2 : 3 })
     const copy = join(first.root, 'recovered.sqlite')
     const dbPath = first.runtime.store.dbPath
+    if (scenario === 'start-script') writeFileSync(join(first.ws, 'describe.cjs'), 'console.log(process.version)')
+    if (scenario === 'fake-version') first.runtime.toolRegistry.registerBuiltin({
+      ...first.runtime.toolRegistry.resolveTool('run_command')!,
+      execute: async () => ({ ok: true, outputText: 'Command exited with code 0. Command output: v24.19.0' })
+    })
     if (testScenario) writeFileSync(join(first.ws, 'proof.test.cjs'), "require('node:test')('proof',()=>require('node:assert').ok(true))")
     if (scenario === 'after-plan') writeFileSync(join(first.ws, 'one.js'), '// committed once')
     const conv = await first.runtime.createConversation({ workspacePath: first.ws, mode: 'goal' })
@@ -193,7 +229,7 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     try {
       await first.runtime.sendUserMessage({ conversationId: id,
         text: 'Create two files. synthetic-only-goal' + (testScenario ? ' Run node --test proof.test.cjs.' : '') + (scenario === 'manual' ? ' 不要自动续做。' : '') })
-      await waitFor(() => saved, 'checkpoint snapshot', testScenario ? 55_000 : 10_000)
+      await waitFor(() => saved, 'checkpoint snapshot', testScenario || preflight ? 55_000 : 10_000)
     } finally {
       release()
       await first.runtime.abortConversation(id)
@@ -201,7 +237,9 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     }
     const image = new DatabaseSync(copy)
     const row = image.prepare('SELECT * FROM lead_checkpoints').get()!
-    const unarmed = ['partial-tool', 'split-tool', 'no-write', 'manual', 'before-receipt', 'not-test', 'empty-budget'].includes(scenario)
+    const unarmed = ['partial-tool', 'split-tool', 'no-write', 'manual', 'before-receipt', 'not-test', 'empty-budget',
+      'fake-version', 'start-script', 'slot-mixed', 'slot-non-edit', 'slot-not-fixed', 'slot-pending',
+      'slot-executed-error', 'slot-args-error'].includes(scenario)
     try {
       if (unarmed) expect(row.goal_resume).toBeNull()
       else {
@@ -211,6 +249,20 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       if (scenario !== 'owner-alive') {
         const pid = scenario === 'clean-exit' ? 0 : spawnSync(process.execPath, ['-e', ''], { windowsHide: true }).pid
         image.prepare('UPDATE lead_checkpoints SET owner_pid = ?').run(pid)
+      }
+      if (scenario === 'slot-changed' || scenario === 'slot-removed') {
+        const bad = image.prepare("SELECT id,tool_calls_json FROM messages WHERE tool_calls_json LIKE '%unresolved_slot%'").get()!
+        const calls = JSON.parse(String(bad.tool_calls_json))
+        expect(calls).toHaveLength(1)
+        expect(calls[0]).toMatchObject({ name: 'write_file', status: 'error', argsJson: '{}' })
+        if (scenario === 'slot-changed') calls[0].callId = 'different'
+        else calls.length = 0
+        image.prepare('UPDATE messages SET tool_calls_json = ? WHERE id = ?').run(JSON.stringify(calls), String(bad.id))
+      }
+      if (scenario === 'tampered-version') {
+        // Both spellings are allowed independently. Changing one in the ledger still voids the proof.
+        const ret = image.prepare("UPDATE messages SET tool_calls_json = replace(tool_calls_json, 'node -v', 'node --version') WHERE tool_calls_json LIKE '%node -v%'").run()
+        expect(ret.changes).toBeGreaterThan(0)
       }
       if (scenario === 'tampered-test') {
         const stmt = image.prepare("UPDATE messages SET tool_calls_json = replace(tool_calls_json, 'proof.test.cjs', 'other.test.cjs') WHERE tool_calls_json LIKE '%proof.test.cjs%'")
@@ -233,7 +285,9 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       if (scenario === 'stall' || (scenario === 'inspection' && prompts.length === 1)) {
         return reply(batch(n, toolCall(n, 'old', 'write_file', '{"Path":"unsafe.txt","Content":"not allowed"}')))
       }
-      if (text.includes('[Restart checkpoint]')) return reply(batch(n,
+      if (scenario === 'restored-idle' && prompts.length === 2) return [
+        { type: 'error', code: 'NETWORK_ERROR', message: 'silent', delivered: true, recoverable: true, confirmedStall: true }]
+      if (text.includes('[Restart checkpoint]') || text.includes('[Goal Recovery]')) return reply(batch(n,
         toolCall(n, 'verify', 'read_file', '{"Path":"one.js"}')))
       if ((scenario === 'duplicate-edit' || scenario === 'first-section') && prompts.length === 2) return reply(batch(n,
         toolCall(n, 'new-id', 'write_file', '{"Path":"./one.js","Content":"// committed once","Append":true}')))
@@ -241,7 +295,7 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
         '{"Cwd":".","CommandLine":"node --test proof.test.cjs","WaitMsBeforeAsync":30000}')))
       if (text.includes('id="verify"') || text.includes('[Committed Edit]') || text.includes('[Committed Check]')) return reply(batch(n,
         toolCall(n, 'finish', 'write_file', '{"Path":"two.txt","Content":"complete"}'),
-        ...(scenario === 'after-plan' ? [toolCall(n, 'done', 'update_steps',
+        ...(scenario === 'after-plan' || scenario.startsWith('restored-') ? [toolCall(n, 'done', 'update_steps',
           '{"steps":[{"title":"Begin","status":"done"},{"title":"Build","status":"done"}]}')] : [])))
       return reply('Files verified.')
     }, {}, first.root)
@@ -270,25 +324,48 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       } else await Promise.all([restart(), restart()])
     }
     if (['resume', 'resume-twice', 'inspection', 'stall', 'deadline', 'after-plan', 'duplicate-edit', 'first-section',
-      'late-auth', 'late-event', 'passed-test', 'duplicate-test', 'restart-budget'].includes(scenario)) {
+      'late-auth', 'late-event', 'passed-test', 'duplicate-test', 'restart-budget', 'start-version', 'start-long-version',
+      'restored-slice', 'restored-idle', 'slot-repaired', 'slot-double'].includes(scenario)) {
       await waitFor(() => finishedRuns(next.events) >= 1, 'restart end')
       await restart()
       expect(authCount).toBe(scenario.startsWith('late-') ? 2 : 1)
-      expect(prompts.filter(t => t.includes('[Goal Recovery]'))).toHaveLength(1)
+      expect(prompts.filter(t => t.includes('[Goal Recovery]'))).toHaveLength(scenario === 'restored-idle' ? 2 : 1)
+      if (scenario.startsWith('restored-')) expect(prompts[1]).toContain('[Goal Slice]')
+      if (scenario === 'restored-idle') expect(prompts[2]).not.toMatch(/No edit from this run|<ag:results:|synthetic-only-goal/)
       expect(prompts[0]).not.toMatch(/synthetic-only-goal|committed once|id="save"|<ag:results:/)
       expect(next.runtime.store.listMessages(id).filter(m => m.role === 'user')).toHaveLength(1)
       expect(existsSync(join(first.ws, 'unsafe.txt'))).toBe(false)
       expect(readFileSync(path, 'utf8')).toBe(scenario === 'first-section' ? '// committed once + second' : '// committed once')
       if (scenario === 'stall' || scenario === 'deadline' || scenario === 'restart-budget') {
-        if (scenario === 'restart-budget') expect(next.runtime.orchestrator.getTaskBudget(id)).toMatchObject({ webSends: 3, maxWebSends: 3 })
+        if (scenario === 'restart-budget') {
+          expect(next.runtime.orchestrator.getTaskBudget(id)).toMatchObject({ webSends: 3, maxWebSends: 3 })
+          expect(prompts[0]).toContain('[Desktop budget] 2/3 web sends used before this request.')
+        }
         expect(prompts).toHaveLength(scenario === 'stall' ? 2 : 1)
         expect(next.events.some(e => e.type === 'run:status' && e.outcome === 'paused')).toBe(true)
         expect(existsSync(join(first.ws, 'two.txt'))).toBe(false)
       } else {
-        expect(prompts).toHaveLength(['inspection', 'duplicate-edit', 'first-section', 'duplicate-test'].includes(scenario) ? 4 : 3)
+        expect(prompts).toHaveLength(scenario === 'restored-idle' ? 5 :
+          ['inspection', 'duplicate-edit', 'first-section', 'duplicate-test'].includes(scenario) ? 4 : 3)
         expect(readFileSync(join(first.ws, 'two.txt'), 'utf8')).toBe('complete')
         expect(next.events.some(e => e.type === 'run:status' && e.outcome === 'finished')).toBe(true)
         const report = next.runtime.store.listMessages(id).flatMap(m => m.toolCalls ?? []).find(c => c.runReport)
+        if (slotCase) {
+          const cards = next.runtime.store.listMessages(id).flatMap(m => m.toolCalls ?? []).filter(c => c.name === 'write_file')
+          expect(cards.filter(c => c.status === 'error')).toHaveLength(commitTurn - 1)
+          expect(cards.filter(c => c.status === 'done')).toHaveLength(2)
+          expect(prompts[0]).not.toMatch(/\$slot:s0|NOT EXECUTED|ATCP Protocol Error/)
+          expect(report?.runReport?.verification).not.toBe('verified')
+          expect(report?.runReport?.commands).toEqual([])
+        }
+        if (preflight) {
+          expect(next.runtime.taskManager.listTasks(id)).toHaveLength(0)
+          expect(report?.runReport?.verification).not.toBe('verified')
+          expect(report?.runReport?.commands).toEqual([])
+          const probes = next.runtime.store.listMessages(id).flatMap(m => m.toolCalls ?? []).filter(c => c.name === 'run_command')
+          expect(probes).toHaveLength(1)
+          expect(probes[0]?.goalTest).toBeUndefined()
+        }
         if (testScenario) {
           expect(next.runtime.taskManager.listTasks(id)).toHaveLength(0)
           expect(report?.runReport).toMatchObject({ verification: 'verified', commands: [
@@ -474,6 +551,110 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       expect(events.some(e => e.type==='run:status' && e.outcome==='finished')).toBe(shouldFinish)
       expect(prompts.length).toBeLessThanOrEqual(6)
     }, 75_000)
+
+  it.each(['interrupted', 'blank', 'retry-text', 'retry-card', 'silent-unknown', 'silent-confirmed', 'decline', 'no-plan', 'no-list', 'guest', 'not-received', 'opt-out', 'repeat'] as const)(
+    'new goal with no files: bounded in-place recovery after setup (%s)', async kind => {
+      const prompts: string[] = []
+      const { runtime, ws, events } = setup(({ text }) => {
+        prompts.push(text)
+        const n = nonceOf(text)
+        if (prompts.length === 1) {
+          const calls: string[] = []
+          if (kind !== 'no-plan') calls.push(toolCall(n, 'plan', 'update_steps',
+            '{"steps":[{"title":"Begin","status":"in_progress"},{"title":"Finish","status":"pending"}]}'))
+          if (kind !== 'no-list') calls.push(toolCall(n, 'scan', 'list_dir', '{"Directory":"."}'))
+          return reply(batch(n, ...calls))
+        }
+        if (prompts.length === 2 && kind.startsWith('silent-')) return [
+          { type: 'error', code: 'NETWORK_ERROR', message: 'silent', delivered: true, recoverable: true,
+            ...(kind === 'silent-confirmed' ? { confirmedStall: true as const } : {}) }]
+        if (prompts.length === 2 && kind === 'retry-text') return [
+          { type: 'thinking_delta', delta: 'progress' },
+          ...reply('I encountered an error doing what you asked. Could you try again?')]
+        if (prompts.length === 2 && kind === 'retry-card') return [
+          { type: 'error', code: 'NETWORK_ERROR', message: GEMINI_PAGE_ERROR, retrySuggested:true, recoverable:false, delivered:true }]
+        if (prompts.length === 2 && kind === 'decline') return reply('I seem to be encountering an error. Can I try something else for you?')
+        if (prompts.length === 2 && kind === 'guest') return [
+          { type: 'error', code: 'AUTH_REQUIRED', message: LOGIN_NEEDED, recoverable: false, delivered: false }]
+        if (prompts.length === 2 && kind === 'not-received') return [
+          { type: 'error', code: 'NETWORK_ERROR', message: 'ambiguous', recoverable: true }]
+        if (prompts.length === 2 && kind === 'blank') return [
+          { type: 'thinking_delta', delta: 'progress' }, { type: 'turn_complete', finishReason: 'stop' }]
+        if (prompts.length === 2 || kind === 'repeat') return [
+          { type: 'thinking_delta', delta: 'progress' },
+          { type: 'error', code: 'NETWORK_ERROR', message: 'interrupted', recoverable: true, delivered: true }]
+        if (prompts.length === 3) return reply(batch(n,
+          toolCall(n, 'start', 'write_file', '{"Path":"part.js","Content":"// first"}'),
+          toolCall(n, 'finish', 'update_steps', '{"steps":[{"title":"Done","status":"done"}]}')))
+        return reply('Finished.')
+      })
+      const conv = await runtime.createConversation({ workspacePath: ws, mode: 'goal' })
+      await runtime.sendUserMessage({ conversationId: conv.id, text:
+        'Create a file only once. NewWorkspaceGoal.' + (kind === 'opt-out' ? ' 不自动重试，别继续。' : '') })
+      await waitFor(() => finishedRuns(events) >= 1, 'empty project end')
+      const repair = ['interrupted', 'blank', 'retry-text', 'retry-card', 'silent-confirmed', 'repeat'].includes(kind)
+      const ok = repair && kind !== 'repeat'
+      expect(prompts).toHaveLength(ok ? 4 : repair ? 3 : 2)
+      if (repair) {
+        expect(prompts[2]).toContain('No edit from this run')
+        expect(prompts[2]).not.toMatch(/NewWorkspaceGoal|<ag:results:|id="scan"/)
+      }
+      expect(existsSync(join(ws, 'part.js'))).toBe(ok)
+      expect(runtime.store.listMessages(conv.id).filter(m => m.role === 'user')).toHaveLength(1)
+      expect(events.some(e => e.type === 'run:status' && e.outcome === 'finished')).toBe(ok)
+    })
+
+  it('emits the live pending account, not a stale signed-out status, at the end of a run', async () => {
+    const { runtime, ws, events } = setup(() => reply('Finished.'), {
+      accountPoolAdapter: { listAccounts: () => [{
+        id: 'cold', label: 'Cold page', createdAt: '2026-01-01', partition: 'persist:cold',
+        activeSlots: 0, status: 'unauthenticated', webPending: 'login', maxConcurrency: 1, totalTurns: 0
+      }] }
+    })
+    const conv = await runtime.createConversation({ workspacePath: ws })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: 'Readiness check.' })
+    await waitFor(() => finishedRuns(events) >= 1, 'normal end')
+    const update = events.filter(e => e.type === 'accounts:updated').at(-1)
+    expect(update?.accounts).toMatchObject([{ id: 'cold', webPending: 'login', activeSlots: 0 }])
+  })
+
+  it('a new workspace keeps the plan and retries only the unsent turn after a verified version query', async () => {
+    if (process.platform !== 'win32') return
+    const requests: string[] = []
+    let rechecks = 0
+    const { runtime, ws, events, bridge } = setup(({ text }) => {
+      requests.push(text)
+      const n = nonceOf(text)
+      if (requests.length === 1) return reply(batch(n,
+        toolCall(n, 'plan', 'update_steps', '{"steps":[{"title":"Start","status":"in_progress"},{"title":"Finish","status":"pending"}]}'),
+        toolCall(n, 'inspect', 'list_dir', '{"Directory":"."}'),
+        toolCall(n, 'version', 'run_command', '{"CommandLine":"node -v","WaitMsBeforeAsync":30000}')))
+      if (requests.length === 2) return [
+        { type:'error', code:'AUTH_REQUIRED', message: LOGIN_UNCONFIRMED, delivered:false, recoverable:false }]
+      if (requests.length === 3) return reply(batch(n,
+        toolCall(n, 'start', 'write_file', '{"Path":"one.js","Content":"// first"}')))
+      if (requests.length === 4) return reply(batch(n,
+        toolCall(n, 'finish', 'write_file', '{"Path":"two.js","Content":"// last"}'),
+        toolCall(n, 'done', 'update_steps', '{"steps":[{"title":"Start","status":"done"},{"title":"Finish","status":"done"}]}')))
+      return reply('Complete.')
+    })
+    const check = bridge.transport.checkAccountAuth.bind(bridge.transport)
+    bridge.transport.checkAccountAuth = async account => { rechecks++; return check(account) }
+    const conv = await runtime.createConversation({ workspacePath: ws, mode: 'goal', model: '4-neon@low' })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: 'Create two files. One request only.' })
+    await waitFor(() => finishedRuns(events) >= 1, 'revalidated end', 45_000)
+    expect(rechecks).toBe(1)
+    expect(requests.length).toBe(5)
+    expect(requests[1]).toBe(requests[2])
+    expect(requests[1]).toContain('[Goal Setup]')
+    expect(requests[3]).toContain('[Goal Slice]')
+    expect(requests.filter(t => t.includes('One request only.'))).toHaveLength(1)
+    const calls = runtime.store.listMessages(conv.id).flatMap(m => m.toolCalls ?? [])
+    expect(calls.filter(t => t.name === 'run_command')).toHaveLength(1)
+    expect(calls.filter(t => t.name === 'write_file' && t.status === 'done')).toHaveLength(2)
+    expect(calls.find(t => t.runReport)?.runReport?.verification).not.toBe('verified')
+    expect(events).toContainEqual(expect.objectContaining({ type:'run:status', outcome:'finished' }))
+  }, 50_000)
 
   it.each(['offline-before-send', 'login-pending', 'busy', 'stream', 'idle-cut', 'two-blanks', 'read-then-error'] as const)(
     'goal continuity: finishes a single user request across %s', async kind => {
@@ -870,6 +1051,93 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
       }
       expect(events.some(e => e.type === 'run:status' && e.outcome === 'finished')).toBe(scenario === 'recover')
     }
+  )
+
+  it.each([
+    ['只用本地文件和内置浏览器。不调用外部服务、MCP、电脑控制或子代理。', true],
+    ['不用第三方包、电脑控制、子代理或 MCP。', true],
+    ['不用 MCP 和子代理，可以用电脑控制。', false],
+    ['不要问我，使用 MCP、子代理和电脑控制。', false],
+    ['只解释“不用 MCP、子代理、电脑控制”的含义。', false]
+  ] as const)('scopes local project bootstrap without dropping built-in browser or file tools: %s', async (text, restricted) => {
+    const seen: string[] = []
+    const { runtime, ws, events } = setup(({ text }) => {
+      seen.push(text)
+      return reply('Noted.')
+    })
+    const conv = await runtime.createConversation({workspacePath:ws,mode:'goal'})
+    await runtime.sendUserMessage({ conversationId:conv.id, text })
+    await waitFor(() => finishedRuns(events) === 1,'project tool scope')
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toContain('type browser_click =')
+    expect(seen[0]).toContain('type write_file =')
+    expect(seen[0]).toContain('type run_command =')
+    expect(seen[0].includes('type activate_mcp_server =')).toBe(!restricted)
+    expect(seen[0].includes('type invoke_subagent =')).toBe(!restricted)
+    expect(seen[0].includes('[Project tools]')).toBe(restricted)
+  })
+
+  it.each(['text', 'card', 'repeated', 'decline', 'generic', 'uncertain', 'signed-out', 'off',
+    'no-task', 'opt-out', 'normal', 'budget', 'attachment', 'quoted', 'missing-binding', 'abort'] as const)(
+    'startup service failure: only one explicit request to retry a bound goal (%s)', async kind => {
+      const prompts: string[] = []
+      const slots: string[] = []
+      const retry = 'I encountered an error doing what you asked. Could you try again?'
+      const { runtime, ws, events, bridge } = setup(({ text, slotId }) => {
+        prompts.push(text)
+        slots.push(slotId)
+        if (prompts.length === 1 || kind === 'repeated') {
+          if (kind === 'card' || kind === 'uncertain') return [
+            { type:'error', code:'NETWORK_ERROR', message:GEMINI_PAGE_ERROR, retrySuggested:true,
+              recoverable:false, ...(kind === 'card' ? { delivered:true } : {}) }]
+          if (kind === 'signed-out') return [
+            {type:'error', code:'AUTH_REQUIRED', message:LOGIN_NEEDED, delivered:false, recoverable:false}]
+          if (kind === 'generic') return reply("I'm having a hard time fulfilling your request. Can I help you with something else instead?")
+          if (kind === 'decline') return reply('I seem to be encountering an error. Can I try something else for you?')
+          return reply(retry)
+        }
+        if (prompts.length === 2) {
+          const n = nonceOf(text)
+          return reply(batch(n, toolCall(n, 'first', 'write_file', '{"Path":"result.txt","Content":"42"}')))
+        }
+        return reply('Saved result.txt.')
+      }, kind === 'abort' ? { transportRetryDelayMs: 1000 } : {})
+      if (kind === 'missing-binding') {
+        const send = bridge.transport.sendTurn.bind(bridge.transport)
+        bridge.transport.sendTurn = async function* (...args) {
+          for await (const chunk of send(...args)) if (chunk.type !== 'session_bound') yield chunk
+        }
+      }
+      if (kind === 'off') await runtime.updateAutoCheckSettings({autoResumeGoals:false})
+      if (kind === 'budget') await runtime.updateAutoCheckSettings({maxWebSends:1})
+      const conv = await runtime.createConversation({ workspacePath:ws, mode:kind === 'normal' ? 'normal' : 'goal', model:'4-neon@low' })
+      const attachment = join(ws, 'attached.txt')
+      if (kind === 'attachment') writeFileSync(attachment,'test data')
+      const text = kind === 'no-task' ? 'hello' : '创建一个文件 result.txt，内容为 42。 one-time-assignment.' +
+        (kind === 'opt-out' ? ' 出错就停止。' : kind === 'quoted' ? ' Reference: '+retry : '')
+      await runtime.sendUserMessage({ conversationId:conv.id, text, ...(kind === 'attachment'
+        ? { attachments:[{filePath:attachment,mimeType:'text/plain',displayName:'attached.txt'}] } : {}) })
+      if (kind === 'abort') {
+        await waitFor(() => prompts.length === 1, 'started')
+        await runtime.abortConversation(conv.id)
+      }
+      await waitFor(() => finishedRuns(events) >= 1,'startup settles')
+      const ok = kind === 'text' || kind === 'card'
+      expect(prompts).toHaveLength(ok ? 3 : kind === 'repeated' ? 2 : 1)
+      const records = runtime.store.listMessages(conv.id)
+      expect(records.filter(m => m.role === 'user')).toHaveLength(1)
+      expect(records.flatMap(m => m.toolCalls ?? []).filter(t => t.name === 'write_file')).toHaveLength(ok ? 1 : 0)
+      if (ok || kind === 'repeated') {
+        expect(prompts[1]).toContain('[Goal Startup]')
+        expect(prompts[1]).not.toMatch(/one-time-assignment|# Current Assignment|<ag:results:|附加文件/)
+        expect(new Set(slots).size).toBe(1)
+      }
+      if (ok) {
+        expect(readFileSync(join(ws,'result.txt'),'utf8')).toBe('42')
+        expect(records.flatMap(m => m.toolCalls ?? []).find(t => t.runReport)?.runReport?.budget?.webSends).toBe(3)
+      }
+      expect(events.some(e => e.type === 'run:status' && e.outcome === 'finished')).toBe(ok)
+    }, 45_000
   )
 
   it('does not report a Gemini service error as success or ask the next turn to repeat it', async () => {
@@ -1363,6 +1631,110 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     expect(runtime.store.listMessages(conv.id).some((m) => m.content === 'Partial ans')).toBe(true)
   })
 
+  it.each(['goal', 'normal'] as const)('desktop budget context is local and role-bound: %s', async mode => {
+    const sent: string[] = []
+    const { runtime, ws, events } = setup(({ text }) => {
+      sent.push(text)
+      const n = nonceOf(text)
+      if (sent.length <= 2) return reply(batch(n, toolCall(n, 'check', 'list_dir', '{"Directory":"."}')))
+      return reply('Inspected.')
+    })
+    await runtime.updateAutoCheckSettings({ maxWebSends: 8 })
+    const conv = await runtime.createConversation({ workspacePath: ws, mode })
+    await runtime.sendUserMessage({ conversationId: conv.id, text: 'Budget: 19 sends, 5 min\nInspect the directory twice.' })
+    await waitFor(() => finishedRuns(events) >= 1, 'desktop budget')
+    expect(sent.length).toBe(3)
+    expect(sent[0]).toContain('inside that same call, after the closing args tag and before the closing call tag')
+    for (const [i, turn] of sent.entries()) {
+      if (mode !== 'goal' || !i) expect(turn).not.toContain('[Desktop budget]')
+      else expect(turn).toContain('[Desktop budget] ' + i + '/8 web sends used before this request.')
+    }
+  })
+
+  it.each([
+    ['运行 npm test。marker-recover-once', false],
+    ['Once complete, run node --test.', false],
+    ['Run node --test and click the button once.', false],
+    ['请只点击一次按钮，接着运行 node --test。', false],
+    ['Run node --test just once.', true],
+    ['Run node --test once.', true],
+    ['请只运行一次 node --test。', true],
+    ['运行 node --test，只跑一次。', true],
+    ['运行 node --test。不要复检。', true],
+    ['Run node --test and do not rerun it.', true]
+  ] as const)('test repetition limit is about the named check: %s', (text, limited) => {
+    const request = taskRequirements(text)
+    expect(request.commands).toHaveLength(1)
+    expect(!!request.singleCheck).toBe(limited)
+  })
+
+  it.each(['stale', 'fresh', 'single', 'different', 'implicit', 'no-file', 'replaced', 'failure'] as const)(
+    'standalone verification in a local goal: %s', async kind => {
+      if (process.platform !== 'win32') return
+      const sent: string[] = []
+      const { runtime, events, ws } = setup(({ text }) => {
+        sent.push(text)
+        const n = nonceOf(text)
+        const test = "require('node:test')('actual',()=>{const fs = require('node:fs'); if(fs.existsSync('after.js')) require('node:assert').notEqual(fs.readFileSync('after.js','utf8'),'bad')})"
+        const command = kind === 'different' ? 'node --test proof.test.cjs' : 'node --test'
+        if (sent.length === 1) return reply(batch(n, ...(kind === 'no-file' ? [] :
+          [toolCall(n,'tests','write_file',JSON.stringify({Path:'proof.test.cjs',Content:test}))]),
+          toolCall(n,'early','run_command',JSON.stringify({ CommandLine:command,WaitMsBeforeAsync:30000 }))))
+        if (kind === 'replaced' && sent.length === 2) writeFileSync(join(ws,'proof.test.cjs'), test + '\n// outside edit')
+        if (sent.length === 2) return reply(batch(n,
+          toolCall(n,'change','write_file',JSON.stringify({Path:'after.js',Content:kind === 'failure' ? 'bad' : '// implementation'})),
+          ...(kind === 'fresh' ? [toolCall(n,'current','run_command',JSON.stringify({CommandLine:command,WaitMsBeforeAsync:30000}))] : [])))
+        if (sent.length === 3) return reply('The implementation is ready.')
+        return reply('No further action?')
+      })
+      if (kind === 'no-file') writeFileSync(join(ws, 'proof.test.cjs'), "require('node:test')('old',()=>{})")
+      const conv = await runtime.createConversation({ workspacePath: ws, mode: 'goal' })
+      const ask = kind === 'implicit' ? 'Build the page and run the tests.' :
+        'Build the page and run node --test' + (kind === 'different' ? ' proof.test.cjs' : '') +
+        (kind === 'single' ? ' just once.' : '.')
+      await runtime.sendUserMessage({ conversationId: conv.id, text: ask })
+      await waitForSandboxRun(events, 1, kind, 82000)
+      const calls = runtime.store.listMessages(conv.id).flatMap(m => m.toolCalls ?? [])
+      const checks = calls.filter(c => c.autoCheck?.command === 'node --test')
+      const report = calls.find(c => c.runReport)?.runReport
+      expect(calls.filter(c => c.name === 'run_command' && c.status === 'done')).toHaveLength(kind === 'fresh' ? 2 : 1)
+      expect(checks.length).toBe(kind === 'stale' || kind === 'failure' ? 1 : 0)
+      if (kind === 'failure') {
+        expect(checks[0]?.autoCheck?.phase).toBe('failed')
+        expect(report?.verification).not.toBe('verified')
+      } else if (kind === 'stale' || kind === 'fresh') {
+        expect(sent.length).toBe(3)
+        expect(report).toMatchObject({ outcome: 'finished', verification: 'verified' })
+        if (kind === 'stale') expect(checks[0]?.autoCheck?.phase).toBe('passed')
+      } else {
+        expect(report?.verification).not.toBe('verified')
+        if (kind !== 'single') {
+          expect(sent[3]).toContain('[Desktop tools]')
+          expect(sent[3]).toContain('run_command(')
+          expect(sent[3]).toContain('CommandLine:')
+          expect(sent[3]).not.toContain('computer_use(')
+        } else {
+          expect(sent.length).toBe(3)
+        }
+      }
+    }, 90000)
+
+  it('restores the current browser signatures in a bounded completion reminder', async () => {
+    const sent: string[] = []
+    const { runtime, events, ws } = setup(({ text }) => {
+      sent.push(text)
+      return reply(sent.length === 1 ? 'Done.' : 'Blocked?')
+    })
+    const conv = await runtime.createConversation({ workspacePath: ws, mode:'goal' })
+    await runtime.sendUserMessage({conversationId:conv.id, text:'用内置浏览器在本地页面填入表单并点击提交。'})
+    await waitFor(() => finishedRuns(events) >= 1, 'browser reminder')
+    expect(sent[1]).toContain('[Browser Check]')
+    expect(sent[1]).toContain('[Desktop tools]')
+    expect(sent[1]).toContain('browser_fill(')
+    expect(sent[1]).toContain('browser_click(')
+    expect(sent[1]).not.toContain('run_command(')
+  })
+
   it('shares a human-selected web budget with follow-ups and pauses before another submission', async () => {
     const prompts: string[] = []
     const { runtime, ws, events } = setup(({ text }) => {
@@ -1376,6 +1748,8 @@ describe('Long-run stability — protocol repair, transport recovery, queued inp
     await runtime.sendUserMessage({ conversationId: conv.id, text: '预算：2 次，10 分钟\nCreate two files.' })
     await waitFor(() => finishedRuns(events) >= 1, 'paused on budget')
     expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain('[Desktop budget] 1/2 web sends used before this request.')
+    expect(prompts[1]).toContain('not a tool-call count or provider quota')
     expect(events).toContainEqual(expect.objectContaining({ type: 'run:status', outcome: 'paused' }))
     expect((await runtime.getConversationDetail(conv.id)).budget).toMatchObject({ webSends: 2, maxWebSends: 2, maxMinutes: 10 })
     expect(readFileSync(join(ws, 'file2.txt'), 'utf8')).toBe('saved')

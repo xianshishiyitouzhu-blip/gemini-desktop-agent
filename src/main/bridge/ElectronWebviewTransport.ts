@@ -82,6 +82,8 @@ interface ManagedSlot {
   draftParked?: boolean
   /** Bounded read-only retries for one slow homepage; the timer is also its cancellation token. */
   loginRetry?: ReturnType<typeof setTimeout>
+  /** Only on the startup probe, never a user-visible editor or a leased slot. */
+  coldProbe?: 'cold' | 'failed'
   homeReading?: HomeAccountReading
   /** A document navigation or an independent, live homepage check; not a DOM reread. */
   documentConfirmedAt?: number
@@ -96,6 +98,7 @@ function makeSlotLeaseKey(conversationId: string, ownerAgentId: string): string 
 }
 
 const PARKED_OFFSCREEN_BOUNDS = { x: -24000, y: 0, width: 1280, height: 840 }
+const PROBE_HOME = 'https://gemini.google.com/app'
 const ACCOUNT_VIEW_BOUNDS = { ...PARKED_OFFSCREEN_BOUNDS, width: 440, height: 760 }
 
 function resolveGeminiPreloadPath(): string {
@@ -337,6 +340,10 @@ export class ElectronWebviewTransport implements IGeminiTransport {
       if (!state) return false
       if (state.status === 'ready' && !state.webPending) return true
       if (state.status !== 'unauthenticated' || !state.webPending) return false
+      if (state.webPending === 'login' && (seconds === 5 || seconds === 20 || seconds === 60)) {
+        await this.retryFailedGoalHome(accountId)
+        if (this.disposed || !current() || !sameProfile()) return false
+      }
       // An actively leased page has no late-login timer. Use bounded passive checks
       // in that case only, never navigate or click the existing editor.
       if ((seconds === 5 || seconds === 20 || seconds === 60 || seconds === 120) &&
@@ -346,6 +353,56 @@ export class ElectronWebviewTransport implements IGeminiTransport {
       }
     }
     return false
+  }
+
+  /** A new, unattended account homepage can fail before there is any document
+   * to check. Never reload a live editor, a sign-in screen or a previously shown
+   * tab. One additional navigation is reserved for a reported network failure
+   * during initial startup, not a slow load, a guest, or an unknown badge. */
+  private async retryFailedGoalHome(accountId: string): Promise<void> {
+    const candidates = [...this.slots.values()].filter(s => s.accountId === accountId)
+    if (candidates.length !== 1) return
+    const slot = candidates[0]!
+    if (slot.coldProbe !== 'failed' || !this.isIdleColdProbe(slot) || !slot.view) return
+    const wc = slot.view.webContents
+    if (wc.isLoadingMainFrame() || !['', 'data:text/html,', PROBE_HOME].includes(wc.getURL())) return
+    // The network failure listener has already been consumed. Permit the
+    // replacement document one paint, but not another navigation.
+    slot.coldProbe = 'cold'
+    await this.loadAccountDocument(slot.view, PROBE_HOME)
+  }
+
+  private watchFirstHomeLoad(slot: ManagedSlot): void {
+    if (!slot.view) return
+    slot.coldProbe = 'cold'
+    const wc = slot.view.webContents
+    // The first main-frame result consumes this listener. A later load failure
+    // in a healthy tab (or an app redirect) is not a failed initial homepage.
+    const onFailure = (_ev: unknown, _code: number, reason: string, url: string, main: boolean): void => {
+      if (!main) return
+      detach()
+      if (slot.coldProbe !== 'cold') return
+      slot.coldProbe = url === PROBE_HOME &&
+        /^(?:net::)?ERR_(?:CONNECTION_(?:RESET|CLOSED|TIMED_OUT)|TIMED_OUT|NETWORK_CHANGED|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|EMPTY_RESPONSE)$/.test(reason)
+        ? 'failed' : undefined
+    }
+    const detach = () => {
+      wc.removeListener('did-fail-load', onFailure)
+      wc.removeListener('did-finish-load', detach)
+    }
+    wc.on('did-fail-load', onFailure)
+    wc.once('did-finish-load', detach)
+    wc.once('did-redirect-navigation', () => { slot.coldProbe = undefined; detach() })
+  }
+
+  private isIdleColdProbe(slot: ManagedSlot): boolean {
+    const account = this.pool.getAccount(slot.accountId)
+    if (this.disposed || this.slots.get(slot.slotId) !== slot || slot.ownerAgentId !== 'probe' ||
+        slot.conversationId !== 'probe_' + slot.accountId || this.mountedDrawerSlotId === slot.slotId ||
+        slot.busy || slot.leaseOwner || slot.draftParked || !slot.view || slot.view.webContents.isDestroyed() ||
+        account?.status !== 'unauthenticated' || account.webPending !== 'login' || account.activeSlots) return false
+    const { x, width } = slot.view.getBounds()
+    return width > 0 && x + width < 0
   }
 
   private async checkAccountAuthNow(
@@ -408,6 +465,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
         }
       }
     }
+    if (signedOut || authenticated) slot.coldProbe = undefined
     // Never navigate a sign-in screen away from the user when they press “检测”.
     if (!this.disposed && this.pool.getAccount(accountId)) {
       if (!authenticated) this.invalidateHomeReadings(accountId)
@@ -448,7 +506,21 @@ export class ElectronWebviewTransport implements IGeminiTransport {
         const res = await this.sendPreloadCommand(slot, { requestId: randomUUID(), action: 'probe_auth' }, 8_000)
         if (slot.loginRetry !== timer || !current()) return
         if (res.ok && res.auth?.url === url) {
+          if (res.auth.signedOut || res.auth.authenticated) slot.coldProbe = undefined
           if (res.auth.signedOut) return this.markLoginRequired(slot.accountId)
+          // A stalled first paint can hide the account control. This is not
+          // login proof: only a later DOM probe can establish readiness.
+          if (res.auth.signedOut === false && res.auth.authenticated === false && url === PROBE_HOME &&
+              slot.coldProbe === 'cold' && this.isIdleColdProbe(slot)) {
+            const check = await this.sendPreloadCommand(slot, { requestId: randomUUID(), action: 'check_captcha' }, 2_000)
+            if (slot.loginRetry !== timer || !current()) return
+            const canPaint = slot.coldProbe === 'cold' && this.isIdleColdProbe(slot)
+            slot.coldProbe = undefined
+            if (canPaint && check.ok && check.captcha?.detected === false && slot.view) {
+              await this.parkedRenderer.afterColdHomeProbe(slot.view, res)
+              if (slot.loginRetry !== timer || !current()) return
+            }
+          }
           if (res.auth.authenticated && res.auth.waitingForControls) {
             if (this.pool.getAccount(slot.accountId)?.webPending !== 'controls') {
               this.pool.updateAccountAuth(slot.accountId, true, undefined, true)
@@ -777,6 +849,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
         this.markLoginRequired(candidate.accountId)
         throw new Error(LOGIN_NEEDED)
       }
+      candidate.coldProbe = undefined
       candidate.leaseOwner = leaseKey
       try {
         const check = await this.probeAccountPage(candidate, { checkDraft: true })
@@ -1235,6 +1308,10 @@ export class ElectronWebviewTransport implements IGeminiTransport {
 
     slot.frameParser.resetTurnState()
 
+    const bound = slot.geminiChatId
+    const owner = slot.leaseOwner
+    const watchIdleGoal = Boolean(bound && owner && slot.waitForGoalPicker &&
+      slot.ownerAgentId === 'primary' && !slot.gemId && !uploadedCount && !looksLikeMediaPrompt)
     let sessionBoundEmitted = Boolean(slot.geminiChatId)
     let observedBoundPath = sessionBoundEmitted
     let firstPageCid: string | undefined
@@ -1243,7 +1320,10 @@ export class ElectronWebviewTransport implements IGeminiTransport {
     let publishedText = ''
     const publishSnapshot = (text: string) => {
       const patch = diffWebReply(publishedText, text)
-      if (patch) queue.push(patch)
+      if (patch) {
+        resetWatchdog()
+        queue.push(patch)
+      }
       publishedText = text
     }
     let fallbackSentThinking = ''
@@ -1274,25 +1354,39 @@ export class ElectronWebviewTransport implements IGeminiTransport {
           : false
 
     let watchdogTimer: NodeJS.Timeout | null = null
+    // The web client sends heartbeat packets even when a generation is stuck.
+    // Reset only on a first receipt or real growth/change for this turn. Old
+    // DOM snapshots, unrelated polling and repeated candidates buy no time.
     const resetWatchdog = () => {
+      if (finished) return
       if (watchdogTimer) clearTimeout(watchdogTimer)
-      watchdogTimer = setTimeout(() => {
+      watchdogTimer = setTimeout(async () => {
         if (finished) return
         clearCompletionSettleTimer()
         finished = true
-        // Stop any stuck generation on the page so subsequent turns on this slot start cleanly
-        void this.sendPreloadCommand(
-          slot,
-          { requestId: randomUUID(), action: 'stop_generation' },
-          3_000
-        )
+        // A click/empty editor is NOT a receipt. Only a new, exactly matching
+        // posted bubble and a confirmed stop on this very turn can distinguish
+        // a silent generation from uncertain delivery. No prompt is sent again.
+        const current = () => watchIdleGoal && editorAcknowledged && !this.disposed &&
+          !signal?.aborted && slot.leaseOwner === owner && slot.geminiChatId === bound &&
+          slot.waitForGoalPicker && !publishedText && !fallbackSentThinking && !sawImageRefInWire
+        const verify = current()
+        let confirmed = false
+        try {
+          const stop = await this.sendPreloadCommand(slot, {
+            requestId: randomUUID(), action: 'stop_generation',
+            ...(verify ? { idleGoalToken: turnToken, expectedTarget: { geminiChatId: bound } } : {})
+          }, 3_000)
+          confirmed = !!verify && stop.ok && stop.stoppedIdleGoal === turnToken && !!current()
+        } catch { /* A closed renderer cannot prove a receipt. */ }
         queue.push({
           type: 'error',
           code: 'NETWORK_ERROR',
           message: `Gemini Web stream timed out after ${Math.round(this.turnIdleTimeoutMs / 1000)}s of inactivity.`,
           accountId: slot.accountId,
           recoverable: true,
-          delivered: deliveryStatus()
+          delivered: confirmed ? true : deliveryStatus(),
+          ...(confirmed ? { confirmedStall: true as const } : {})
         })
         queue.close()
       }, this.turnIdleTimeoutMs)
@@ -1318,6 +1412,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
       slot.chatUrl = url || `https://gemini.google.com/app/${cleanCid}`
       if (!sessionBoundEmitted) {
         sessionBoundEmitted = true
+        resetWatchdog()
         queue.push({
           type: 'session_bound',
           accountId: slot.accountId,
@@ -1464,6 +1559,9 @@ export class ElectronWebviewTransport implements IGeminiTransport {
             d.isCompleted
         )
         if (isRealCandidate) {
+          if (!hasReceivedRealCandidate || d.thinkingDelta || (d.generatedImageRefs.length && !sawImageRefInWire)) {
+            resetWatchdog()
+          }
           streamsWithCandidate.add(streamId)
           hasReceivedRealCandidate = true
           if (d.rcid) {
@@ -1504,8 +1602,6 @@ export class ElectronWebviewTransport implements IGeminiTransport {
 
     slot.activeTurnListener = (ev: WebTapStreamEventPayload) => {
       if (finished) return
-      resetWatchdog()
-
       switch (ev.kind) {
         case 'slow_receipt': {
           if (ev.turnToken !== turnToken || requestedLiveView || editorAcknowledged || hasReceivedRealCandidate ||
@@ -1646,6 +1742,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
         case 'dom_fallback_delta': {
           if (ev.turnToken !== turnToken || hasReceivedRealCandidate) break
           if (ev.fullThinking.length > fallbackSentThinking.length) {
+            resetWatchdog()
             const deltaT = ev.fullThinking.slice(fallbackSentThinking.length)
             fallbackSentThinking = ev.fullThinking
             queue.push({ type: 'thinking_delta', delta: deltaT })
@@ -1703,6 +1800,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
           requestId: randomUUID(),
           action: 'submit_prompt',
           expectedModel: slot.requestedModel,
+          ...(watchIdleGoal ? { watchIdleGoal: true } : {}),
           uploadedCount,
           expectedTarget: { geminiChatId: slot.geminiChatId, gemId: slot.gemId },
           text: promptText,
@@ -1735,6 +1833,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
         queue.close()
       } else if (submitRes.ok && !finished) {
         editorAcknowledged = true
+        resetWatchdog()
         if (submitRes.submitted?.geminiChatId || firstPageCid) {
           observedBoundPath = true
           emitSessionBoundOnce(submitRes.submitted?.geminiChatId ?? firstPageCid!)
@@ -1962,8 +2061,9 @@ export class ElectronWebviewTransport implements IGeminiTransport {
 
     view.webContents.setBackgroundThrottling(false)
     view.webContents.setAudioMuted(true)
-    this.ensureViewParkedOffscreen(view,
-      params.ownerAgentId === 'probe' && !params.leaseOwner ? ACCOUNT_VIEW_BOUNDS : PARKED_OFFSCREEN_BOUNDS)
+    // A parked native view can report new bounds but retain its original CSS
+    // viewport until shown. Give a startup probe desktop width *at creation*.
+    this.ensureViewParkedOffscreen(view, PARKED_OFFSCREEN_BOUNDS)
 
     if (process.platform === 'win32' && !this.isMock && !params.gemId &&
         ['probe', 'primary', 'model-check'].includes(params.ownerAgentId)) {
@@ -2015,6 +2115,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
 
     // Auto-refresh account status whenever user completes interactive login inside the Live Drawer
     view.webContents.on('did-navigate', (_ev, url) => {
+      if (url !== PROBE_HOME) slot.coldProbe = undefined
       this.parkedRenderer.didNavigate(view, url)
       this.cancelLoginRetry(slot)
       slot.homeReading = undefined
@@ -2037,8 +2138,8 @@ export class ElectronWebviewTransport implements IGeminiTransport {
     view.webContents.on('dom-ready', checkIdlePage)
     view.webContents.on('did-finish-load', checkIdlePage)
 
-    if (params.ownerAgentId === 'probe' && !params.leaseOwner && params.initialUrl === 'https://gemini.google.com/app') {
-      // Fresh account slot only. Never change the location of an existing sign-in or chat.
+    if (params.ownerAgentId === 'probe' && !params.leaseOwner && params.initialUrl === PROBE_HOME) {
+      this.watchFirstHomeLoad(slot)
       await this.loadAccountDocument(view, params.initialUrl)
     } else if (params.geminiChatId) {
       try {
@@ -2215,6 +2316,7 @@ export class ElectronWebviewTransport implements IGeminiTransport {
     try {
       // Re-adding brings the target WebContentsView above any sibling parked views
       hostWin.contentView.addChildView(slot.view)
+      slot.coldProbe = undefined
       this.mountedDrawerSlotId = slot.slotId
       slot.view.setBounds(this.drawerBounds)
     } catch {
@@ -2300,8 +2402,9 @@ export class ElectronWebviewTransport implements IGeminiTransport {
       const failed = (): void => finish(false)
       // An idle account view remains alive and can signal a later dom-ready.
       // The one-off view backing a compact chat would instead be closed here.
-      // Give it a second loading window on the same navigation, not a reload.
-      const timer = setTimeout(failed, confirmingChat ? 40_000 : 20_000)
+      // Slow background chats can exceed 40 s even with a valid session. Bound
+      // the single navigation, never reload or accept a badge from another URL.
+      const timer = setTimeout(failed, confirmingChat ? 90_000 : 20_000)
       wc.once('dom-ready', ready)
       wc.once('destroyed', failed)
       // Even after dom-ready, closing the temporary view can reject the outstanding

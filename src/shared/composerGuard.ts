@@ -107,8 +107,13 @@ export const GEMINI_PAGE_ERROR = 'GEMINI_PAGE_ERROR: 网页已收到请求，但
 
 /** A submitted turn can end in an error card before Gemini mounts a reply. Never treat
  * the user's prompt, quoted errors or unrelated occurrences of "try again" as a receipt. */
+const RETRY_MESSAGE = 'i encountered an error doing what you asked. could you try again?'
 export function isGeminiRetryMessage(value: string): boolean {
-  return value.replace(/\s+/g, ' ').trim().toLowerCase() === 'i encountered an error doing what you asked. could you try again?'
+  return value.replace(/\s+/g, ' ').trim().toLowerCase() === RETRY_MESSAGE
+}
+
+export function quotesGeminiRetryMessage(text: string): boolean {
+  return text.replace(/\s+/g, ' ').toLowerCase().includes(RETRY_MESSAGE)
 }
 
 export function isGeminiFailureMessage(value: string): boolean {

@@ -116,7 +116,7 @@ export function compileToolsToAtcpPrompt(
     `## Syntax Rules`,
     `1. Put normal concise explanation text BEFORE <ag:batch:${nonce}>. Never wrap <ag:batch:${nonce}> inside markdown \`\`\` fences.`,
     `2. You may emit MULTIPLE <ag:call:${nonce} id="c1" name="tool_name"> blocks inside one <ag:batch:${nonce}> to execute tools in parallel.`,
-    `3. For multi-line code, file contents, edit_file Target/Replacement blocks, or complex shell commands, NEVER inline raw multi-line strings inside JSON. Reference "$slot:s0" in <ag:args:${nonce}> and place raw unescaped text inside <ag:slot:${nonce} name="s0">...</ag:slot:${nonce}>.`,
+    `3. For multi-line code, file contents, edit_file Target/Replacement blocks, or complex shell commands, NEVER inline raw multi-line strings inside JSON. Reference "$slot:s0" in <ag:args:${nonce}> and put <ag:slot:${nonce} name="s0">raw unescaped text</ag:slot:${nonce}> inside that same call, after the closing args tag and before the closing call tag.`,
     `4. Never guess a file's contents or report success in advance. A dependent write must wait for the corresponding read result. If a request is denied, respect that decision.`,
     ``,
     ...(tools.some(t => t.name === 'read_file') ? [

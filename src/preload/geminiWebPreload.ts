@@ -612,6 +612,77 @@ function lastPostedPrompt(): Element | undefined {
   return Array.from(document.querySelectorAll('user-query, [data-test-id="user-query"]')).at(-1)
 }
 
+/** The same check is used for early page-error cards and a silent goal.
+ * Never confuse old, quoted, truncated or merely typed text with a new post. */
+function matchingPost(previous: Element | undefined, text: string): Element | undefined {
+  const posted = lastPostedPrompt()
+  if (!posted || posted === previous) return
+  const bubble = posted.querySelector('.query-text, [data-test-id="query-text"]') ?? posted
+  const editor = findComposerElement()
+  if (editor && !composerText(editor).trim() && (matchesPostedPrompt(bubble.textContent ?? '', text) ||
+      (bubble instanceof HTMLElement && matchesPostedPrompt(bubble.innerText, text)))) return posted
+}
+
+// Isolated renderer only. A new send, cancellation or navigation supersedes the
+// proof. Never persist or return the posted text to the main process.
+let idleGoal: { token: string; current: () => Element | undefined } | undefined
+let idleExpiry: ReturnType<typeof setTimeout> | undefined
+
+function forgetIdleGoal(): void {
+  clearTimeout(idleExpiry)
+  idleExpiry = undefined
+  idleGoal = undefined
+}
+
+const STOPPED_REPLY = /^(?:你已让系统停止这条回答|你已停止生成此回答|You stopped this response|You stopped this answer)[.。]?$/i
+const NONEMPTY_REPLY = 'pre, code, blockquote, img, video, audio, canvas, iframe'
+
+function emptyGenerationAfter(posted: Element, stopped = false): boolean {
+  const following = (el: Element) => !!(posted.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+  if (currentPageFailures().some(following)) return false
+  for (const body of document.querySelectorAll('message-content, .markdown, .model-response-text')) {
+    if (!following(body) || !isVisible(body) || body.closest('user-query, [data-test-id="user-query"]')) continue
+    const text = body.innerText.replace(/\s+/g, ' ').trim()
+    if (body.querySelector(NONEMPTY_REPLY) || (text && (!stopped || !STOPPED_REPLY.test(text)))) return false
+  }
+  return true
+}
+
+function stoppedAfter(posted: Element): boolean {
+  // A missing button alone can just mean another layout pass. Require the
+  // service's stop marker AFTER the exact new prompt, never user-supplied text.
+  for (const el of document.querySelectorAll('model-response, model-response :is(span, p, div), message-content, [role="status"], .response-container, .response-footer, .stopped-response')) {
+    if (!isVisible(el) || el.closest('user-query, [data-test-id="user-query"], pre, code, blockquote, [contenteditable="true"]') ||
+        !(posted.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) || el.querySelector(NONEMPTY_REPLY)) continue
+    const text = el.innerText.replace(/\s+/g, ' ').trim()
+    if (STOPPED_REPLY.test(text)) return true
+  }
+  return false
+}
+
+async function stopIdleGoal(token: string): Promise<boolean> {
+  const proof = idleGoal
+  if (!proof || proof.token !== token) return false
+  forgetIdleGoal()
+  const query = proof.current()
+  const button = findStopButton()
+  if (!query || !button || isButtonDisabled(button) || !emptyGenerationAfter(query) || stoppedAfter(query)) return false
+  activeFallbackAbort?.()
+  activeFallbackAbort = null
+  simulateHumanClick(button)
+  const stopped = await waitFor(() => !findStopButton() && proof.current() === query && stoppedAfter(query) ? true : null,
+    1_850, 120)
+  if (!stopped || !emptyGenerationAfter(query, true)) return false
+  // A response can arrive while the click is being acknowledged. A footer
+  // next to partial text is not a receipt for an empty generation. Require
+  // both the clean response and the stop marker after the next layout, too.
+  await sleep(150)
+  if (findStopButton() || proof.current() !== query || !stoppedAfter(query) ||
+      !emptyGenerationAfter(query, true)) return false
+  submissionEpoch++
+  return true
+}
+
 function currentPageFailures(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>(
     'model-response p, model-response message-content, model-response .markdown, [role="alert"], [data-test-id="response-error"]'
@@ -1847,6 +1918,7 @@ ipcRenderer.on(WEB_TAP_IPC.COMMAND_REQ, (_event, req: PreloadCommandRequest & Co
         }
 
         case 'submit_prompt': {
+          forgetIdleGoal()
           const epoch = ++submissionEpoch
           const expectedModel = req.expectedModel ? parseModelSpec(req.expectedModel) : undefined
           const verifyTurn = () => {
@@ -1971,17 +2043,11 @@ ipcRenderer.on(WEB_TAP_IPC.COMMAND_REQ, (_event, req: PreloadCommandRequest & Co
             acknowledged: () => {
               if (epoch !== submissionEpoch) throw new Error('Cancelled')
               if (req.expectedTarget?.geminiChatId) checkTarget()
-              const posted = lastPostedPrompt()
-              if (posted && posted !== lastQuery) {
-                const bubble = posted.querySelector('.query-text, [data-test-id="query-text"]') ?? posted
-                const editor = findComposerElement()
-                if (editor && !composerText(editor).trim() &&
-                    (matchesPostedPrompt(bubble.textContent ?? '', req.text) ||
-                      (bubble instanceof HTMLElement && matchesPostedPrompt(bubble.innerText, req.text)))) {
-                  pageFailure = currentPageFailures().find(el => !priorErrors.has(el) &&
-                    Boolean(posted.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
-                  return true
-                }
+              const posted = matchingPost(lastQuery, req.text)
+              if (posted) {
+                pageFailure = currentPageFailures().find(el => !priorErrors.has(el) &&
+                  Boolean(posted.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+                return true
               }
               if (activeTurnNetFramesSeen > 0 || findStopButton() || getResponseContainers().length > baselineCount) return true
               // Do not reveal draft text, URLs or identifiers in diagnostics.
@@ -1999,6 +2065,25 @@ ipcRenderer.on(WEB_TAP_IPC.COMMAND_REQ, (_event, req: PreloadCommandRequest & Co
               submitted: { baselineCount, geminiChatId: extractChatIdFromUrl(window.location.href),
                 retrySuggested: isGeminiRetryMessage((pageFailure as HTMLElement).innerText) } }
           }
+          if (req.watchIdleGoal && req.expectedTarget?.geminiChatId && req.expectedModel && !req.uploadedCount &&
+              epoch === submissionEpoch && matchesComposerTarget(location.href, req.expectedTarget)) {
+            const url = location.href
+            const selected = selectionProof
+            const observed = matchingPost(lastQuery, req.text)
+            idleGoal = { token: req.turnToken, current: () => {
+              if (epoch !== submissionEpoch || location.href !== url || !selected || selectionProof !== selected ||
+                  detectCaptchaChallenge().detected || probeAuthenticationState().signedOut ||
+                  Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).some(isVisible)) return
+              const editor = findComposerElement(true)
+              if (!editor) return
+              assertBlank(editor)
+              const now = matchingPost(lastQuery, req.text)
+              if (now && (!observed || observed === now)) return now
+            } }
+            // The no-output deadline is four minutes. Do not keep the last
+            // request alive in a warm but idle slot indefinitely.
+            idleExpiry = setTimeout(forgetIdleGoal, 6 * 60_000)
+          }
           startDomFallbackObserver(baselineCount, req.turnToken)
 
           return {
@@ -2012,6 +2097,12 @@ ipcRenderer.on(WEB_TAP_IPC.COMMAND_REQ, (_event, req: PreloadCommandRequest & Co
         }
 
         case 'stop_generation': {
+          if (req.idleGoalToken !== undefined) {
+            checkTarget()
+            const confirmed = await stopIdleGoal(req.idleGoalToken)
+            return { requestId: req.requestId, ok: confirmed, ...(confirmed ? { stoppedIdleGoal: req.idleGoalToken } : {}) }
+          }
+          forgetIdleGoal()
           submissionEpoch++
           activeFallbackAbort?.()
           activeFallbackAbort = null

@@ -210,6 +210,10 @@ export interface ToolCallViewRecord {
   }
   /** Issued by the local task manager path only; not accepted from model output. */
   goalTest?: { taskId: string; cwd: string; scope: string }
+  /** A setup probe is not a passed check. Do not replay it or use it in the test ledger. */
+  goalNodeVersion?: { taskId: string; cwd: string; version: string }
+  /** Parser-only receipt for a solitary file call discarded before any tool ran. */
+  goalRejectedEdit?: 'unresolved_slot'
   /** Set on the card of an automatic check (name AUTO_CHECK_CARD_NAME) */
   autoCheck?: AutoCheckCardInfo
   /** Set on the report shown when a run ends (name RUN_REPORT_CARD_NAME) */

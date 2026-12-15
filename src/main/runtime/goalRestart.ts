@@ -5,7 +5,7 @@ import { validRestartBudget } from './taskBudget'
 import { type TaskBudget, classifyCommand, isDirectCheck, reportsEmptyTestRun, type BackgroundTaskInfo, type RunReportCommand } from '@shared/index'
 import type { SqliteStore } from '../db/sqliteStore'
 import { isPathInside } from './executionPolicy'
-import { editStamp, GOAL_EDITS, GOAL_LOCAL_TOOLS, type EditStamp } from './goalContinuity'
+import { editStamp, GOAL_EDITS, GOAL_LOCAL_TOOLS, nodeVersionReading, type EditStamp } from './goalContinuity'
 
 export const GOAL_WAIT_AUTH = '上次目标已保存。正在等原账号就绪，15 分钟内会自动复核并续做；停止、发送新消息或关闭应用将取消这次自动续做。'
 const MAX_TRACKED_FILES = 128
@@ -18,6 +18,7 @@ export interface RestoredGoal {
   accountId: string
   editedFiles: string[]
   protectedEdits: EditStamp[]
+  prepared: boolean
   tests: RunReportCommand[]
   startedAt: string
 }
@@ -97,22 +98,42 @@ function evidence(store: SqliteStore, messageId: string, issued: number, remaini
   const stamps = new Set<EditStamp>()
   const tests: RunReportCommand[] = []
   const receipts: string[] = []
+  let pendingEdit: string | undefined
   let testedScope: string | undefined
   let planned = false
   for (const m of history.slice(history.indexOf(lastUser) + 1, -1)) {
     if (m.attachments?.length || (m.role === 'assistant' && m.agentName !== 'primary')) return
+    if (pendingEdit && m.role === 'assistant' && !m.toolCalls?.some(c => c.name === pendingEdit)) return
     for (const call of m.toolCalls ?? []) {
+      // A sole missing-slot edit rejected before dispatch has no side effects.
+      // Bind the *whole* card into the ticket, keep it an error in the UI, and
+      // require a later successful edit of the same kind with a real file stamp.
+      if (call.goalRejectedEdit !== undefined) {
+        if (call.goalRejectedEdit !== 'unresolved_slot' || !GOAL_EDITS.has(call.name) ||
+            m.role !== 'assistant' || m.agentName !== 'primary' || m.toolCalls?.length !== 1 ||
+            call.status !== 'error' || call.argsJson !== '{}' || !call.callId || !call.startedAt ||
+            call.startedAt !== call.completedAt || call.diffPatch || call.goalTest || call.goalNodeVersion ||
+            call.images?.length || call.autoCheck || call.runReport) return
+        pendingEdit = call.name
+        receipts.push(JSON.stringify([m.id, call]))
+        continue
+      }
       if (call.status !== 'done') return
       if (call.name === 'run_command') {
-        const proof = call.goalTest
-        if (!proof?.taskId || !/^[0-9a-f]{64}$/.test(proof.scope) || m.agentName !== 'primary' ||
+        const version = call.goalNodeVersion
+        const proof = version ?? call.goalTest
+        if (!proof?.taskId || (version && call.goalTest) || m.agentName !== 'primary' ||
             m.role !== 'assistant' || !call.completedAt || tests.length >= 24) return
         const args = JSON.parse(call.argsJson)
         const command = args.CommandLine
         const cwd = resolve(root, args.Cwd || '.')
-        if (typeof command !== 'string' || !isDirectCheck(command) || classifyCommand(command) !== 'test' ||
-            !isPathInside(cwd, root) || relative(cwd, proof.cwd) || !isAbsolute(proof.cwd) ||
+        if (typeof command !== 'string' || !isPathInside(cwd, root) || relative(cwd, proof.cwd) || !isAbsolute(proof.cwd) ||
             relative(realRoot, realpathSync.native(cwd)) !== relative(root, cwd)) return
+        if (version) {
+          if (receipts.length || edited.size || relative(root, cwd) || !version.version ||
+              nodeVersionReading(command, version.version) !== version.version) return
+        } else if (!call.goalTest || !/^[0-9a-f]{64}$/.test(call.goalTest.scope) ||
+            !isDirectCheck(command) || classifyCommand(command) !== 'test') return
         // On the issuing side query the actual runner again. After a crash the
         // original task no longer exists: validate the hash-bound record only.
         if (arming) {
@@ -120,13 +141,15 @@ function evidence(store: SqliteStore, messageId: string, issued: number, remaini
           if (!task || !task.sandboxed || task.isDaemon || task.ownerAgent !== 'primary' ||
               task.conversationId !== state.id || task.commandLine !== command || task.taskId !== proof.taskId ||
               relative(cwd, task.cwd) || task.status !== 'completed' || task.exitCode !== 0 ||
-              reportsEmptyTestRun(command, task.recentOutput)) return
+              (version ? nodeVersionReading(command, task.recentOutput) !== version.version :
+                reportsEmptyTestRun(command, task.recentOutput))) return
         }
-        if (testedScope && testedScope !== proof.scope) return
-        testedScope = proof.scope
+        receipts.push(JSON.stringify([m.id, call.callId, call.argsJson, proof, call.completedAt]))
+        if (version || !call.goalTest) continue
+        if (testedScope && testedScope !== call.goalTest.scope) return
+        testedScope = call.goalTest.scope
         const folder = relative(root, cwd).replace(/\\/g, '/')
         tests.push({ command, ...(folder ? { cwd: folder } : {}), kind: 'test', status: 'passed', exitCode: 0 })
-        receipts.push(JSON.stringify([m.id, call.callId, call.argsJson, proof, call.completedAt]))
         continue
       }
       if (!GOAL_LOCAL_TOOLS.has(call.name)) return
@@ -135,6 +158,7 @@ function evidence(store: SqliteStore, messageId: string, issued: number, remaini
         const stamp = editStamp(root, call.name, JSON.parse(call.argsJson))
         if (!stamp) return
         stamps.add(stamp)
+        if (pendingEdit === call.name) pendingEdit = undefined
         const file = call.diffPatch?.filePath
         if (!file) return
         const path = resolve(root, file)
@@ -151,7 +175,7 @@ function evidence(store: SqliteStore, messageId: string, issued: number, remaini
   }
   const prepared = planned && files.size > 0 &&
     state.steps.filter(s => s.status === 'pending' || s.status === 'in_progress').length >= 2
-  if ((!edited.size && !prepared) || files.size > MAX_TRACKED_FILES) return
+  if (pendingEdit || (!edited.size && !prepared) || files.size > MAX_TRACKED_FILES) return
   const scope = tests.length ? testScope(root) : undefined
   if (tests.length && (!scope || (testedScope && testedScope !== scope))) return
   const hash = createHash('sha256')
@@ -172,7 +196,7 @@ function evidence(store: SqliteStore, messageId: string, issued: number, remaini
   }
   const goal: RestoredGoal = {
     remaining, budget, accountId: profile.id, editedFiles: [...edited], startedAt: lastUser.createdAt,
-    protectedEdits: [...stamps], tests
+    protectedEdits: [...stamps], prepared, tests
   }
   return { goal, digest: hash.digest('hex') }
 }

@@ -66,7 +66,25 @@ export class ParkedRenderer {
         (!matchesComposerTarget(auth.url, {}) && !accountHomeForChat(auth.url)) ||
         page.isDestroyed() || page.getURL() !== auth.url) return
     this.cold.delete(view)
-    if (!auth.framePending || !parked(view) || page.isBeingCaptured()) return
+    if (auth.framePending) await this.requestFrame(view)
+  }
+
+  /** The dedicated, never-mounted, non-interactive startup probe can have the
+   * opposite dependency: its badge mounts only *after* a paint. The transport
+   * must first rule out redirects, sign-out, a leased tab and challenges. This
+   * operation cannot establish login; a separate, fresh DOM reading must. */
+  async afterColdHomeProbe(view: WebContentsView, res: PreloadCommandResponse): Promise<void> {
+    const auth = res.auth
+    if (!this.cold.has(view) || !res.ok || auth?.authenticated !== false || auth.signedOut !== false ||
+        !auth.framePending || auth.url !== 'https://gemini.google.com/app' ||
+        view.webContents.isDestroyed() || view.webContents.getURL() !== auth.url || !parked(view)) return
+    this.cold.delete(view)
+    await this.requestFrame(view)
+  }
+
+  private async requestFrame(view: WebContentsView): Promise<void> {
+    const page = view.webContents
+    if (page.isDestroyed() || !parked(view) || page.isBeingCaptured()) return
     // Electron has no "request frame" API for a parked, non-OSR view.
     // Use the compositor's copy request with NO intersection with the page.
     // A missing rect or zero width would mean the full page; never use either.

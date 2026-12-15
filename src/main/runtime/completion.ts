@@ -7,6 +7,10 @@ export interface CompletionRequest {
   skip: boolean
   require: 'test' | 'check' | null
   browser?: RunBrowserCheck['required']
+  /** A narrow user opt-out, not a source of new capabilities. */
+  projectTools?: true
+  /** Do not request another test after the user limited the run to one pass. */
+  singleCheck?: true
   /** Local-only comparison criteria; never turned into tool calls or put in reminders. */
   artifacts?: RequestedArtifact[]
   commands?: string[]
@@ -85,23 +89,44 @@ function namedOutputs(text: string): RequestedArtifact[] {
   return outputs
 }
 
+/** A standalone negative list, not a mention, quote or tool output. Never
+ * infer permission to do anything from the absence of such a list. */
+function excludesDesktopExtensions(text: string): boolean {
+  return text.split(/[，,。；;！!？?\n]/).some(clause => {
+    const match = /^(?:请)?(?:不调用|不使用|不用|不要(?:调用|使用)|禁止(?:调用|使用)?)([^“”‘’"'`]{1,80})$/.exec(clause.trim())
+    if (!match) return false
+    const words = new Set(match[1]!.toLowerCase().split(/、|以及|或者|或|和|与|及/).map(s => s.trim()))
+    return words.has('mcp') && words.has('子代理') && (words.has('电脑控制') || words.has('电脑操作'))
+  })
+}
+
 /** A small allow-list of explicit runner names. Match the requested command,
  * not an unrelated passing script. This is a comparison, never shell input. */
 export function taskRequirements(input: string): CompletionRequest {
   const text = userInstruction(input)
   const request = completionRequest(input)
   if (!text || isExplanation(text) || /只读|只分析|只解释|只做计划|禁止写|不要写|不改动|read[- ]only|just (?:explain|plan|review)|do not (?:make changes|write)/i.test(text)) return request
+  if (excludesDesktopExtensions(text)) request.projectTools = true
   const artifacts = namedOutputs(text)
   if (artifacts.length) request.artifacts = artifacts
   if (request.skip) return request
   const commands = new Set<string>()
-  const runs = /(?:^|运行|执行|重?跑|跑通|通过|验收[:：]?|\b(?:run|execute|rerun|pass)\s+|[；;、])\s*[\x60"']?((?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|build|typecheck|lint|check)(?::[\w-]+)?|node(?:\.exe)?\s+--test(?:\s+[\w./\\-]+\.[cm]?js)?|(?:python(?:\.exe)?\s+-m\s+)?(?:pytest|unittest)(?:\s+discover)?|go test(?:\s+\.\/\.\.\.)?|cargo test|dotnet test|vitest run)(?=$|[\s，,。；;、.!\x60"'！]|到通过|通过)/gi
+  let once = false
+  const runs = /(?:^|(?:运行|执行|重?跑)(?:\s*(?:一|1)\s*(?:次|遍|轮))?|跑通|通过|验收[:：]?|\b(?:run|execute|rerun|pass)\s+|[；;、])\s*[\x60"']?((?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|build|typecheck|lint|check)(?::[\w-]+)?|node(?:\.exe)?\s+--test(?:\s+[\w./\\-]+\.[cm]?js)?|(?:python(?:\.exe)?\s+-m\s+)?(?:pytest|unittest)(?:\s+discover)?|go test(?:\s+\.\/\.\.\.)?|cargo test|dotnet test|vitest run)(?=$|[\s，,。；;、.!\x60"'！]|到通过|通过)/gi
   for (const match of text.matchAll(runs)) {
     const command = match[1]!.replace(/\s+/g, ' ')
-    if (isDirectCheck(command)) commands.add(command)
+    if (!isDirectCheck(command)) continue
+    commands.add(command)
+    // Bind "once" to the runner, not to a ticket name or a UI action.
+    const after = text.slice(match.index + match[0].length)
+    if (/(?:运行|执行|跑)\s*(?:一|1)\s*(?:次|遍|轮)/.test(match[0]) ||
+        /^[\x60"']?\s*(?:[，,。;；]\s*)?(?:(?:(?:只|仅|最多|限)(?:需要|允许|能)?(?:运行|执行|跑|测试|检查)?\s*)?(?:一|1)\s*(?:遍|次|轮)|(?:(?:just|only)\s+)?once\b)/i.test(after)) once = true
   }
   if (commands.size) {
     request.commands = [...commands]
+    if (once || /(?:不要|不用|禁止|别|无需|不许|不准)(?:自动)?(?:复测|复检|重跑|重复(?:运行|执行|测试))|\b(?:no|never|do not|don['’]t)\s+(?:repeat|rerun|retest)\b/i.test(text)) {
+      request.singleCheck = true
+    }
     request.require ??= 'check'
   }
   return request

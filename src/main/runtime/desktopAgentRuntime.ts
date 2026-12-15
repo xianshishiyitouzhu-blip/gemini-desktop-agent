@@ -236,6 +236,7 @@ export class DesktopAgentRuntime implements CoreManagedRendererMethods {
 
     this.orchestrator = new AgentOrchestrator({
       computerController: this.computerController,
+      listCurrentAccounts: () => this.accountPoolAdapter?.listAccounts?.() ?? this.store.listAccounts(),
       dataDir: this.dataDir,
       store: this.store,
       transport: this.transport,

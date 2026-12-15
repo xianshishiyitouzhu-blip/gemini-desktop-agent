@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve, sep } from 'node:path'
 import {
@@ -25,6 +25,7 @@ import {
   diagnosticKey,
   formatDiagnostics,
   isCodeFile,
+  needsVerification,
   outputTail,
   planChecksForChanges,
   runCheckPlan,
@@ -89,8 +90,19 @@ interface RunState {
   /** A repair must not run another "before" check of the already failing intermediate revision. */
   checked?: Set<string>
   declined?: boolean
+  /** Only a new root suite that already passed inside the command sandbox in this goal. */
+  standalone?: { root: string; testFile: string; hash: string; dirty: boolean }
   /** What the previous pass found, to notice a fix round that changed nothing */
   lastSignature?: string
+}
+
+/** A previously green file is not authority to run a replacement suite. */
+function suiteHash(path: string): string | undefined {
+  try {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 1_048_576) return
+    return createHash('sha256').update(readFileSync(path)).digest('hex')
+  } catch { return }
 }
 
 export interface OpenCard {
@@ -258,15 +270,49 @@ export class AutoCheckController {
   }
 
   private testOptions(conversationId: string) {
+    const request = this.runStates.get(conversationId)?.request
     return {
-      preferTests: this.runStates.get(conversationId)?.request?.require === 'test',
-      skipTests: !this.deps.sandbox?.isActive()
+      preferTests: request?.require === 'test',
+      skipTests: !!request?.singleCheck || !this.deps.sandbox?.isActive()
     }
   }
 
   private admitsTest(command: string): boolean {
     const sandbox = this.deps.sandbox
     return !!sandbox?.isActive() && !sandbox.isBypassed(command)
+  }
+
+  /** No package.json is required by the Node test runner. Remember a *known*
+   * suite, never guess one from the presence of a JS file or model prose. */
+  public rememberNodeSuite(conversationId: string, cwd: string): void {
+    const state = this.runStates.get(conversationId)
+    const req = state?.request
+    if (!state || !req || req.skip || req.singleCheck || req.require !== 'test' ||
+        req.commands?.length !== 1 || req.commands[0] !== 'node --test') return
+    const root = resolve(cwd)
+    const testFile = Array.from(this.changedFiles.get(conversationId) ?? []).find(file =>
+      /^[\w.-]+\.test\.[cm]?js$/.test(relative(root, file)))
+    const hash = testFile && suiteHash(testFile)
+    if (testFile && hash) state.standalone = { root, testFile, hash, dirty: false }
+  }
+
+  private standaloneCheck(id: string, cwd: string, files: string[]): CheckPlan | undefined {
+    const state = this.runStates.get(id)
+    const suite = state?.standalone
+    const command = 'node --test'
+    if (!state || !suite?.dirty || state.exhausted || !this.admitsTest(command) ||
+        this.deps.store.getAutoCheckSettings().autoResumeGoals === false ||
+        relative(suite.root, cwd) || existsSync(join(cwd, 'package.json')) ||
+        !this.deps.commandState || this.deps.commandState(id, cwd, command)) return
+    const changed = files.filter(file => isPathInside(file, cwd) && needsVerification(file))
+    if (!changed.length) return
+    // Do not retry after an error, removal, replacement by a link or denial.
+    state.standalone = undefined
+    if (suiteHash(suite.testFile) !== suite.hash) return
+    return {
+      key: cwd + '|' + command, cwd, command, label: 'Node 测试复检', source: 'project-test',
+      steps: [{ type: 'shell', commandLine: command }], allowPrefix: command, files: changed
+    }
   }
 
   /** A write_file / edit_file call changed this file (any agent of the conversation). */
@@ -277,6 +323,8 @@ export class AutoCheckController {
       this.changedFiles.set(conversationId, files)
     }
     files.add(resolve(filePath))
+    const suite = this.runStates.get(conversationId)?.standalone
+    if (suite && needsVerification(filePath) && isPathInside(resolve(filePath), suite.root)) suite.dirty = true
   }
 
   private evaluate(command: string, workspaceRoot: string, conversationId?: string): PolicyDecision {
@@ -449,12 +497,12 @@ export class AutoCheckController {
     changed.clear()
     if (!ok) return null
 
-    const plans = planChecksForChanges(
-      opts.workspaceRoot,
-      files,
-      customCheckCommandFor(ok.settings, this.projectOf(opts.workspaceRoot)),
-      this.testOptions(opts.conversationId)
-    )
+    const custom = customCheckCommandFor(ok.settings, this.projectOf(opts.workspaceRoot))
+    const plans = planChecksForChanges(opts.workspaceRoot, files, custom, this.testOptions(opts.conversationId))
+    if (!plans.length && !custom && ok.mode === 'goal' && ok.settings.maxFixRounds > 0) {
+      const recheck = this.standaloneCheck(opts.conversationId, opts.workspaceRoot, files)
+      if (recheck) plans.push(recheck)
+    }
     if (plans.length === 0) {
       this.hintNoCheck(opts.conversationId, opts.workspaceRoot, files)
       return null

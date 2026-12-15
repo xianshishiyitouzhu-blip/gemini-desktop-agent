@@ -241,6 +241,8 @@ export type RawStreamChunk =
       delivered?: boolean
       /** Only a confirmed, standalone web-service retry message. Never authorizes resending. */
       retrySuggested?: boolean
+      /** Exact new prompt in the bound chat; the client stopped this still-empty generation. */
+      confirmedStall?: true
     }
 
 export interface SessionCreateOptions {

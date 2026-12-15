@@ -192,6 +192,123 @@ async function runDriver(simulate: (s: TestSlot) => PreloadCommandResponse, fres
 }
 
 describe('bridge live turn, intercepted page IPC', () => {
+  it.each(['confirmed', 'missing', 'wrong-token', 'route-change', 'unleased', 'ordinary', 'upload', 'no-receipt'] as const)(
+    'watchdog: requires the matching stop proof for a silent goal (%s)', async kind => {
+      vi.useFakeTimers()
+      const bridge = createGeminiBridgeSuite({ mockMode:true, turnIdleTimeoutMs:1000 })
+      const transport = bridge.transport as unknown as {
+        sendPreloadCommand: (s: TestSlot, r: { action:string; turnToken?:string; idleGoalToken?:string }) => Promise<PreloadCommandResponse>
+        driveLiveTurnStream: (slot: TestSlot, text: string, lease: object, signal: undefined,
+          state: { submitted: boolean }, uploads?: number) => AsyncIterable<RawStreamChunk>
+      }
+      const slot = {
+        accountId:'one', geminiChatId:'original', ownerAgentId:'primary', waitForGoalPicker: kind !== 'ordinary',
+        leaseOwner:kind === 'unleased' ? undefined : 'one::primary',
+        frameParser:{ resetTurnState: () => {}, feed: () => [] }
+      }
+      const actions:string[] = []
+      let token:string | undefined
+      let stopToken:string | undefined
+      transport.sendPreloadCommand = async (_slot, req) => {
+        actions.push(req.action)
+        if (req.action === 'submit_prompt') {
+          token = req.turnToken
+          if (kind === 'no-receipt') await new Promise(r => setTimeout(r,1200))
+          return { requestId:'q', ok:true, submitted:{ baselineCount:1, geminiChatId:'original' } }
+        }
+        stopToken = req.idleGoalToken
+        if (kind === 'route-change') slot.geminiChatId = 'other'
+        return { requestId:'s', ok:true, ...(kind === 'missing' ? {} :
+          { stoppedIdleGoal: kind === 'wrong-token' ? 'different' : token }) }
+      }
+      const events: RawStreamChunk[] = []
+      const run = (async () => {
+        for await (const item of transport.driveLiveTurnStream(slot, 'result', {}, undefined, {submitted:false},
+          kind === 'upload' ? 1 : 0)) events.push(item)
+      })()
+      try {
+        await vi.advanceTimersByTimeAsync(1500)
+        await run
+        expect(actions).toEqual(['submit_prompt','stop_generation'])
+        expect(token).toBeTruthy()
+        expect(stopToken).toBe(['unleased','ordinary','upload','no-receipt'].includes(kind) ? undefined : token)
+        expect(events).toHaveLength(1)
+        const error = events.at(-1)
+        expect(error?.type).toBe('error')
+        if (error?.type === 'error') {
+          expect(error.delivered).toBe(kind === 'confirmed' ? true : undefined)
+          expect(error.confirmedStall).toBe(kind === 'confirmed' ? true : undefined)
+        }
+      } finally {
+        bridge.dispose()
+        vi.useRealTimers()
+      }
+    })
+
+  it.each(['idle wire', 'ignored activity', 'idle DOM', 'new text', 'new thought', 'new DOM'] as const)(
+    'bounds idle generation by actual model progress (%s)', async scenario => {
+      vi.useFakeTimers()
+      const bridge = createGeminiBridgeSuite({ mockMode: true, turnIdleTimeoutMs: 1000 })
+      const transport = bridge.transport as unknown as {
+        sendPreloadCommand: (slot: TestSlot, request: {action:string; turnToken?: string}) => Promise<PreloadCommandResponse>
+        driveLiveTurnStream: (slot: TestSlot, text: string, lease: object, signal: undefined,
+          state: { submitted: boolean }) => AsyncIterable<RawStreamChunk>
+      }
+      const actions: string[] = []
+      let token = ''
+      transport.sendPreloadCommand = async (_s, req) => {
+        actions.push(req.action)
+        if (req.turnToken) token = req.turnToken
+        return { requestId: 'fixture', ok: true }
+      }
+      let delta: object = {}
+      const slot: TestSlot = {
+        accountId: 'test', geminiChatId: 'oldchat',
+        frameParser: { resetTurnState: () => {}, feed: () => [{ generatedImageRefs: [], ...delta }] }
+      }
+      const events: RawStreamChunk[] = []
+      const flow = (async () => {
+        for await (const e of transport.driveLiveTurnStream(slot, 'hi', {}, undefined, { submitted: false })) events.push(e)
+      })()
+      const wire = (next:object) => {
+        delta = next
+        slot.activeTurnListener?.({ kind:'net_stream_chunk', streamId:'s', chunk:'frame' })
+      }
+      const dom = (fullText: string, turnToken=token) =>
+        slot.activeTurnListener?.({ kind: 'dom_fallback_delta', turnToken, fullText, fullThinking:'' })
+      try {
+        await vi.advanceTimersByTimeAsync(0)
+        expect(token).toBeTruthy()
+        if (scenario.endsWith('DOM')) dom('one')
+        else if (scenario !== 'ignored activity') wire({ hasCandidate:true, textSnapshot:'one' })
+        await vi.advanceTimersByTimeAsync(800)
+        if (scenario === 'new text') wire({hasCandidate:true, textSnapshot:'two'})
+        else if (scenario === 'new thought') wire({hasCandidate:true, thinkingDelta:'update'})
+        else if (scenario === 'new DOM') dom('two')
+        else if (scenario === 'idle DOM') dom('one')
+        else if (scenario === 'idle wire') wire({hasCandidate:true, textSnapshot:'one'})
+        else {
+          slot.activeTurnListener?.({ kind:'net_stream_start', streamId:'noise', transportType:'fetch', url:app })
+          slot.activeTurnListener?.({ kind:'url_changed', url:app+'/oldchat' })
+          dom('obsolete','other-turn')
+          wire({})
+        }
+        await vi.advanceTimersByTimeAsync(205)
+        expect(actions.includes('stop_generation')).toBe(!scenario.startsWith('new'))
+        await vi.advanceTimersByTimeAsync(1000)
+        await flow
+        expect(actions).toEqual(['submit_prompt','stop_generation'])
+        expect(events.at(-1)).toMatchObject({ type:'error', code:'NETWORK_ERROR', recoverable:true })
+        const last = events.at(-1)
+        expect(last?.type === 'error' && last.delivered).toBe(scenario === 'ignored activity' ? undefined : true)
+      } finally {
+        await vi.advanceTimersByTimeAsync(1500)
+        await flow
+        bridge.dispose()
+        vi.useRealTimers()
+      }
+    })
+
   it('keeps the chat binding for a confirmed page failure, without resending', async () => {
     const { events } = await runDriver(s => {
       s.activeTurnListener?.({ kind: 'url_changed', url: app + '/newchat' })

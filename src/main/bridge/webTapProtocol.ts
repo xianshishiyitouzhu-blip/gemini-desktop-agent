@@ -67,8 +67,10 @@ export type PreloadCommandRequest = { homeReading?: HomeAccountReading } & (
       expectedModel?: GeminiModelTier
       text: string
       turnToken: string
+      /** Arm one local, exact-bubble check only in an already bound goal. */
+      watchIdleGoal?: true
     }
-  | { requestId: string; action: 'stop_generation' }
+  | { requestId: string; action: 'stop_generation'; idleGoalToken?: string }
   | { requestId: string; action: 'harvest_images' }
   | { requestId: string; action: 'start_new_chat' }
 )
@@ -85,6 +87,8 @@ export interface PreloadCommandResponse {
   error?: string
   /** True only when no picker appeared and no model choice was made. */
   modelPickerPending?: true
+  /** Client stopped the same still-empty turn in place. Not a general delivery ACK. */
+  stoppedIdleGoal?: string
   /** Layout signal only. Does not attest login or the selected model. */
   pickerVisible?: boolean
   /** Visible picker label after selection, never the requested model echoed back. */

@@ -22,6 +22,7 @@ import { createGeminiBridgeSuite, type MockTurnResponder } from '@main/bridge'
 import { findDevServerUrl, isLocalPageUrl, normalizeBrowserUrl } from '@main/bridge/browserUrls'
 import { DesktopAgentRuntime } from '@main/runtime'
 import { computeVerification } from '@main/runtime/runReport'
+import { LOGIN_NEEDED, LOGIN_UNCONFIRMED } from '@shared/webAccount'
 
 const tempDirs: string[] = []
 
@@ -315,7 +316,7 @@ describe('Run report and page check in the agent loop', () => {
       await runtime.shutdown()
       bridge.dispose()
     })
-    return { runtime, ws, events }
+    return { runtime, ws, events, bridge }
   }
 
   it.each(['做', '写', '创建', '生成', '新建'])('requires evidence even for “%s一个” when a model claims success', async verb => {
@@ -350,6 +351,88 @@ describe('Run report and page check in the agent loop', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'run:status', outcome: scenario === 'correct' ? 'finished' : 'paused' }))
     if (scenario !== 'correct') expect(reports(runtime.store.listMessages(conv.id))[0]).toMatchObject({ outcome: 'paused', verification: 'unverified' })
   })
+
+  it.each(['pending', 'user-stop', 'disabled', 'unknown', 'signed-out', 'outside', 'console-error',
+    'no-recovery', 'with-attachment', 'still-pending', 'edited-login'] as const)(
+    'bound local preview: only the proven unsent text gets another login check (%s)', async scenario => {
+      const browser = new FakeBrowser(() => scenario === 'console-error' ? ['page error'] : [])
+      const prompts: string[] = []
+      let checks = 0
+      const { runtime, ws, events, bridge } = setup(({ text }) => {
+        prompts.push(text)
+        const turn = prompts.length
+        const n = nonceOf(text)
+        if (turn === 1) return reply(calls(n, [
+          ['w', 'write_file', { Path: 'index.html', Content: '<input id="q"><button>Save</button>' }],
+          ['b', 'browser_navigate', { url: scenario === 'outside' ? 'https://example.org/' : pathToFileURL(join(ws,'index.html')).href }],
+          ['f', 'browser_fill', { selectorOrRef: '#q', value: 'single-entry' }],
+          ['c', 'browser_click', { selectorOrRef: 'button' }],
+          ['s', 'browser_snapshot', {}],
+          ['p', 'browser_screenshot', {}]
+        ]))
+        if (turn === 2 && scenario !== 'with-attachment') {
+          return reply(calls(n, [['doc', 'write_file', { Path: 'README.md', Content: 'Saved once.' }]]))
+        }
+        if (turn === 3 && scenario === 'no-recovery') return [
+          { type:'error', code:'NETWORK_ERROR', message:'silent', delivered:true, recoverable:true, confirmedStall:true }]
+        if (turn <= 3 || scenario === 'still-pending') return [
+          { type:'error', code:'AUTH_REQUIRED', recoverable:false,
+            ...(scenario === 'unknown' ? {} : { delivered:false }),
+            message:scenario === 'signed-out' ? LOGIN_NEEDED : LOGIN_UNCONFIRMED }]
+        return reply('Checked the form once.')
+      }, browser)
+      const auth = bridge.transport.checkAccountAuth.bind(bridge.transport)
+      bridge.transport.checkAccountAuth = async id => {
+        checks++
+        if (scenario === 'edited-login') await runtime.updateAutoCheckSettings({ autoResumeGoals:false })
+        return auth(id)
+      }
+      if (scenario === 'disabled') await runtime.updateAutoCheckSettings({ autoResumeGoals:false })
+      const conv = await runtime.createConversation({ mode:'goal', workspacePath:ws, model:'4-neon@low' })
+      await runtime.sendUserMessage({ conversationId:conv.id,
+        text:'做一个本地网页，用内置浏览器打开并填写表单、点击提交。' + (scenario === 'user-stop' ? '出错就停止。' : '') })
+      await waitFor(() => finishedRuns(events) === 1,'local preview login preflight')
+      const messages = runtime.store.listMessages(conv.id)
+      const records = messages.flatMap(m => m.toolCalls ?? [])
+      for (const name of ['browser_fill','browser_click','browser_screenshot']) {
+        expect(records.filter(t => t.name === name && t.status === 'done')).toHaveLength(1)
+      }
+      expect(prompts.every(t => !t.includes('[Goal Recovery]'))).toBe(true)
+      expect(messages.filter(m => m.role === 'user')).toHaveLength(1)
+      const retry = scenario === 'pending' || scenario === 'still-pending'
+      expect(checks).toBe(retry || scenario === 'edited-login' ? 1 : 0)
+      expect(prompts).toHaveLength(retry ? 4 : scenario === 'with-attachment' ? 2 : 3)
+      if (retry) expect(prompts[3]).toBe(prompts[2])
+      if (scenario === 'pending') {
+        expect(reports(messages)[0]).toMatchObject({
+          outcome:'finished', budget:{webSends:3}, browserCheck:{met:true, clicks:1, fills:1} })
+      } else expect(reports(messages)[0]?.outcome).not.toBe('finished')
+    }, 60_000
+  )
+
+  it('a green page cannot verify a failed goal with a stale requested test', async () => {
+    if (process.platform !== 'win32') return
+    let turn = 0
+    const { runtime, ws, events } = setup(({ text }) => {
+      const n = nonceOf(text)
+      if (++turn === 1) return reply(calls(n, [
+        ['w', 'write_file', { Path:'core.test.cjs', Content:"require('node:test')('ok',()=>require('node:assert').ok(true))" }],
+        ['check', 'run_command', {CommandLine:'node --test',WaitMsBeforeAsync:30000}]
+      ]))
+      if (turn === 2) return reply(calls(n, [
+        ['page', 'write_file', {Path:'index.html', Content:'<h1>ready</h1>'}],
+        ['view', 'browser_navigate', {url:pathToFileURL(join(ws,'index.html')).href}]
+      ]))
+      return [{type:'error',code:'AUTH_REQUIRED',message:LOGIN_NEEDED,delivered:false,recoverable:false}]
+    }, new FakeBrowser(() => []))
+    const conv = await runtime.createConversation({ workspacePath:ws, mode:'goal' })
+    await runtime.sendUserMessage({ conversationId:conv.id, text:'实现本地网页，执行 node --test。用内置浏览器打开 index.html。' })
+    await waitFor(() => finishedRuns(events) === 1,'failed after preview',50_000)
+    const [report] = reports(runtime.store.listMessages(conv.id))
+    expect(report).toMatchObject({outcome:'failed',commands:[{status:'passed',stale:true}],pages:[{errors:[]}]})
+    expect(report?.verification).toBe('unverified')
+    expect(report?.missingEvidence).toMatch(/指定命令/)
+  },60_000)
 
   it('a different green command does not prove the named test ran', async () => {
     let turns = 0

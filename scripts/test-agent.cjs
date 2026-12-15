@@ -38,3 +38,4 @@ if (!process.exitCode && fs.realpathSync.native(stage) === stage && path.dirname
 } else if (process.exitCode) {
   console.error('Diagnostic fixture retained at:', stage)
 }
+if (!process.exitCode) require('../tests/offline_desktop_exit.cjs')

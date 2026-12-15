@@ -23,12 +23,15 @@ esbuild.buildSync({
 const env = { ...process.env, NODE_PATH: path.join(root, 'node_modules') }
 for (const k of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'GDA_MOCK_TRANSPORT', 'GDA_USER_DATA_DIR', 'GDA_SMOKE_TEST']) delete env[k]
 if (process.platform === 'win32') {
-  const profile = path.join(stage, 'parked')
-  fs.mkdirSync(profile)
-  const result = spawnSync(require('electron'), [
-    path.join(stage, 'render.cjs'), '--user-data-dir=' + profile, '--offline-parked-goal'
-  ], { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 40000 })
-  assert.equal(result.status, 0, 'parked render: ' + (result.error || result.signal || result.status))
+  for (const layout of ['parked', 'compact']) {
+    const profile = path.join(stage, layout)
+    fs.mkdirSync(profile)
+    const result = spawnSync(require('electron'), [
+      path.join(stage, 'render.cjs'), '--user-data-dir=' + profile, '--offline-parked-goal',
+      ...(layout === 'compact' ? ['--compact-home'] : [])
+    ], { env, cwd: root, windowsHide: true, stdio: 'inherit', timeout: 45000 })
+    assert.equal(result.status, 0, layout + ' render: ' + (result.error || result.signal || result.status))
+  }
 }
 function verifyHistory() {
   const profile = path.join(stage, 'profile')
@@ -71,8 +74,8 @@ async function verifySession(kind) {
     launch: retry => start(retry ? 'recover' : 'start'),
     unchanged: () => true
   })
-  const restarted = ['confirmed', 'changed', 'checked', 'changed-suite', 'delayed'].includes(kind)
-  assert.equal(result.code, kind === 'ambiguous' ? 74 : 0)
+  const restarted = ['confirmed', 'changed', 'checked', 'changed-suite', 'delayed', 'setup', 'slot', 'twice'].includes(kind)
+  assert.equal(result.code, kind === 'ambiguous' || kind === 'twice' ? 74 : 0)
   assert.deepEqual(phases, restarted ? ['start', 'recover'] : ['start'])
   if (!restarted) await manual('recover')
   await manual('reopen')
@@ -80,6 +83,6 @@ async function verifySession(kind) {
 }
 async function main() {
   verifyHistory()
-  for (const kind of ['confirmed', 'ambiguous', 'changed', 'stop', 'checked', 'changed-suite', 'delayed']) await verifySession(kind)
+  for (const kind of ['confirmed', 'ambiguous', 'changed', 'stop', 'checked', 'changed-suite', 'delayed', 'setup', 'slot', 'twice']) await verifySession(kind)
 }
 main().catch(err => { console.error(err); process.exitCode = 1 })

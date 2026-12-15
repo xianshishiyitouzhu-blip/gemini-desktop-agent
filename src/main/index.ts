@@ -642,6 +642,23 @@ async function createMainWindow(bridge: GeminiBridgeSuite): Promise<BrowserWindo
   // A renderer may invoke IPC before loadFile resolves. Make this the event target first.
   mainWindow = win
 
+  const revokeWindow = (): void => {
+    const owner = runtime?.computerController.owner
+    if (mainWindow === win && owner) void runtime?.abortConversation(owner).catch(() => {})
+  }
+  win.webContents.on('did-start-loading', revokeWindow)
+  win.webContents.on('render-process-gone', revokeWindow)
+  win.once('closed', () => {
+    if (mainWindow !== win) return
+    revokeWindow()
+    mainWindow = null
+    bridge.transport.setHostWindow(null)
+    bridge.browserController.setHostWindow(null)
+    // Hidden offscreen BrowserWindows count towards window-all-closed. Only
+    // quitting through the normal cleanup path disposes them and the profile.
+    if (!isSmokeTest) requestDesktopQuit()
+  })
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url)
@@ -673,19 +690,6 @@ async function createMainWindow(bridge: GeminiBridgeSuite): Promise<BrowserWindo
 
   if (reopeningGoal && !win.isDestroyed()) win.showInactive()
   win.on('focus', () => win.flashFrame(false))
-
-  const revokeWindow = (): void => {
-    const owner = runtime?.computerController.owner
-    if (mainWindow === win && owner) void runtime?.abortConversation(owner).catch(() => {})
-  }
-  win.webContents.on('did-start-loading', revokeWindow)
-  win.webContents.on('render-process-gone', revokeWindow)
-  win.on('closed', () => {
-    if (mainWindow === win) {
-      revokeWindow()
-      mainWindow = null
-    }
-  })
 
   return win
 }
@@ -813,10 +817,11 @@ async function startDesktop(): Promise<void> {
   runtime = services.agentRuntime
 
   registerIpcHandlers(runtime, bridgeSuite)
-  mainWindow = await createMainWindow(bridgeSuite)
+  const win = await createMainWindow(bridgeSuite)
+  if (win.isDestroyed() || isQuitting) return
 
   if (isSmokeTest) {
-    await runSmokeCheckAndExit(mainWindow, runtime)
+    await runSmokeCheckAndExit(win, runtime)
     return
   }
 
@@ -827,8 +832,8 @@ async function startDesktop(): Promise<void> {
   }
 
   app.on('activate', async () => {
-    if (BrowserWindow.getAllWindows().length === 0 && bridgeSuite) {
-      mainWindow = await createMainWindow(bridgeSuite)
+    if (!mainWindow && bridgeSuite && !isQuitting) {
+      await createMainWindow(bridgeSuite)
     }
   })
 }
@@ -848,6 +853,7 @@ if (!app.requestSingleInstanceLock()) {
     win.focus()
   })
   void startDesktop().catch(async (err: unknown) => {
+    if (isQuitting) return // window closed during the initial navigation
     console.error('DESKTOP_START_FAILED:', err instanceof ProfileError ? err.message : 'INITIALIZATION_ERROR')
     if (!isSmokeTest && careSwitch === undefined) {
       const diagnostic = existsSync(join(__dirname, '../../../Start.cmd'))
@@ -867,16 +873,16 @@ if (!app.requestSingleInstanceLock()) {
   })
 }
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit()
-  }
-})
+function requestDesktopQuit(): void {
+  if (process.platform !== 'darwin' && !isQuitting) app.quit()
+}
+
+app.on('window-all-closed', requestDesktopQuit)
 
 app.on('before-quit', (event) => {
+  event.preventDefault()
   if (isQuitting) return
   isQuitting = true
-  event.preventDefault()
 
   void (async () => {
     try {

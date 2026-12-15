@@ -17,6 +17,7 @@ import { useTranscriptWindow } from './useTranscriptWindow'
 import type { TaskBudget } from '@shared/index'
 import { useAgentStore } from '@renderer/store/useAgentStore'
 import { parseModelSpec } from '@shared/index'
+import { LOGIN_UNCONFIRMED } from '@shared/webAccount'
 import { basename, cx, formatElapsedSeconds } from '@renderer/lib/format'
 import { BrandMark, Button, IconButton, Kbd, SparkSpinner } from '@renderer/components/common/ui'
 import { TopBar } from '@renderer/components/topbar/TopBar'
@@ -256,6 +257,7 @@ export const ChatStreamPane: React.FC = () => {
   const noAnswer = runError?.startsWith('GEMINI_NO_ANSWER:') ?? false
   const noToolRequest = runError?.startsWith('GEMINI_NO_TOOLS:') ?? false
   const webReason = runError?.replace(/^\[(?:DOM_CHANGED|AUTH_REQUIRED|CAPTCHA_BLOCKED|NETWORK_ERROR)\]\s*/, '') ?? ''
+  const pendingLogin = webReason === LOGIN_UNCONFIRMED
   const wrongModel = webReason.startsWith('MODEL_UNAVAILABLE:')
   const wrongChat = !unconfirmed && webReason.startsWith('CHAT_CHANGED:')
   const draftProblem = !unconfirmed && /^(?:DRAFT_PRESENT|COMPOSER_CHANGED|GENERATION_BUSY):/.test(webReason)
@@ -449,7 +451,7 @@ export const ChatStreamPane: React.FC = () => {
                         <div className="text-[13.5px] font-medium text-fg">
                           {noToolRequest ? '文件操作未执行' : noAnswer ? '模型未回答本轮问题' : pageError ? 'Gemini 网页生成失败' : wrongModel ? '网页未确认所选模型' :
                             wrongChat ? '原网页对话不可用' : draftProblem ? '请先核对网页输入框' :
-                            unconfirmed ? '发送状态待核对' : isAuthError ? 'Google 账号尚未登录或需完成验证' : '执行中断 · 运行异常'}
+                            unconfirmed ? '发送状态待核对' : pendingLogin ? '网页账号状态待确认' : isAuthError ? 'Google 账号尚未登录或需完成验证' : '执行中断 · 运行异常'}
                         </div>
                         {modelProblem ? (
                           <p className="text-[12.5px] text-fg-2 leading-relaxed">

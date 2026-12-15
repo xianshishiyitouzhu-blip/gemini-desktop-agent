@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { GEMINI_PAGE_ERROR, isGeminiFailureMessage, isGeminiNonAnswer, isGeminiRetryMessage } from '@shared/composerGuard'
+import { join, relative, resolve } from 'node:path'
+import { GEMINI_PAGE_ERROR, isGeminiFailureMessage, isGeminiNonAnswer, isGeminiRetryMessage, quotesGeminiRetryMessage } from '@shared/composerGuard'
 import { LOGIN_UNCONFIRMED } from '@shared/webAccount'
-import { FIRST_STEP_NOTE, GOAL_RECOVERY_NOTE, GOAL_SLICE, GoalContinuity } from './goalContinuity'
+import { FIRST_STEP_NOTE, GOAL_RECOVERY_NOTE, GOAL_START_NOTE, GOAL_EDITS, GoalContinuity, nodeVersionReading, type GoalToolProof } from './goalContinuity'
 import { budgetStop, newTaskBudget, reserveWebSend } from './taskBudget'
 import { armGoalRestart, GOAL_WAIT_AUTH, restoreGoal, testScope, type RestoredGoal } from './goalRestart'
 import { reportsNoLocalTools, splitWebReply } from '@shared/webReply'
@@ -48,6 +48,7 @@ import {
   classifyCommand,
   isDirectCheck,
   reportsEmptyTestRun,
+  compileJsonSchemaToCompactTs,
   compileToolsToAtcpPrompt,
   formatTurnContinuation,
   generateSessionNonce,
@@ -73,7 +74,7 @@ import type { CommandSandbox } from '../sandbox/commandSandbox'
 import type { TerminalTaskManager } from '../tools/terminalTaskEngine'
 import { AutoCheckController } from './autoCheck'
 import { PageCheckController } from './pageCheck'
-import { RunReporter } from './runReport'
+import { RunReporter, localPageScope } from './runReport'
 import { taskRequirements, isTaskContinuation, type CompletionRequest } from './completion'
 import type { MemoryManager } from './memory'
 import type { ContextCompactor } from './contextCompactor'
@@ -241,6 +242,7 @@ interface TurnTransportError {
   /** Local parser state, never taken from the error text. */
   interrupted?: boolean
   retrySuggested?: boolean
+  confirmedStall?: true
   unexecutedCalls?: boolean
 }
 
@@ -258,8 +260,9 @@ interface ModelTurnResult {
   error?: TurnTransportError
   /** Stopped by a CAPTCHA wall (banner already shown) */
   blocked: boolean
-  /** Chat id reported by `session_bound` during this turn */
+  /** Paired identity reported by session_bound during this turn. */
   boundChatId?: string
+  boundAccountId?: string
 }
 
 function emptyTurnInput(): TurnInput {
@@ -436,6 +439,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     private readonly deps: {
       dataDir: string
       store: SqliteStore
+      /** Pool statuses such as webPending are runtime-only and not in SQLite. */
+      listCurrentAccounts?: SqliteStore['listAccounts']
       transport: IGeminiTransport
       browserController: IBrowserController
       toolRegistry: ToolRegistry
@@ -1687,7 +1692,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             if (runOutcome === 'finished' || runOutcome === 'stopped') this.pendingVerification.delete(opts.conversationId)
             // Evidence of what the run did: files, commands, checks, pages and screenshots
             await this.runReports
-              .finish(opts.conversationId, runOutcome, this.getTaskBudget(opts.conversationId))
+              .finish(opts.conversationId, runOutcome, this.getTaskBudget(opts.conversationId),
+                this.pendingVerification.get(opts.conversationId))
               .catch((err: unknown) => console.warn('[RunReport] could not post the report:', err))
           }
           // Told once nothing else of the conversation runs (workers, subagents, a queued next run)
@@ -2191,12 +2197,12 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       !opts.initialAttachments?.length && !suppressEmptyFollowup
       ? this.deps.store.getConversation(opts.conversationId) : undefined
     const continuity = new GoalContinuity(initialGoal?.mode === 'goal', opts.restoredGoal?.protectedEdits,
-      opts.restoredGoal?.tests.some(t => !t.stale))
+      opts.restoredGoal?.tests.some(t => !t.stale), opts.restoredGoal?.prepared)
     let replayReminder = false
     let reviewingCommittedAction = false
-    let verifiedTests = new Set<string>()
-    const canContinueGoal = (meta: ActorSessionMeta): boolean => {
-      if (!continuity.eligible || this.disposed || handle.abortController.signal.aborted || handle.inbox.length ||
+    let toolProofs = new Map<string, GoalToolProof>()
+    const sameActiveGoal = (meta: ActorSessionMeta): boolean => {
+      if (this.disposed || handle.abortController.signal.aborted || handle.inbox.length ||
           !meta.preferredAccountId || meta.mode !== 'goal' || initialGoal?.workspacePath !== meta.workspaceRoot ||
           initialGoal.model !== meta.model || !this.autoChecks.canContinue(opts.conversationId) ||
           this.deps.store.getAutoCheckSettings().autoResumeGoals === false) return false
@@ -2207,6 +2213,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         now.summary.model === meta.model && now.sessionNonce === meta.nonce &&
         now.summary.activeAccountId === meta.preferredAccountId && now.summary.geminiChatId === meta.resumeChatId
     }
+    const canContinueGoal = (meta: ActorSessionMeta): boolean => continuity.eligible && sameActiveGoal(meta)
     let waitBudgetMs = this.deps.verificationWaitMs ?? 45_000
     const hookBase = (workspaceRoot: string, iter: number) => ({
       conversationId: opts.conversationId,
@@ -2264,12 +2271,12 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       }
 
       if (pendingInput.userMessages.length) continuity.clearProtection()
-      if (continuity.eligible) {
+      if (continuity.tracking) {
         const unfinished = pendingInput.results.some(r => r.name === 'update_steps')
           ? this.deps.store.getConversation(opts.conversationId)?.steps.filter(s =>
               s.status === 'pending' || s.status === 'in_progress').length ?? 0 : 0
-        continuity.observe(pendingInput, unfinished, verifiedTests)
-        verifiedTests.clear()
+        continuity.observe(pendingInput, unfinished, toolProofs)
+        toolProofs.clear()
       }
 
       if (opts.agentRole === 'primary' && pendingInput.userMessages.length) {
@@ -2346,6 +2353,11 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       const isBootstrapTurn = !meta.resumeChatId && !handle.slotId
       meta.toolFilter.enableComputerTools = opts.agentRole === 'primary' && opts.inputSource === 'user' &&
         !!this.deps.computerController?.enabled(opts.conversationId)
+      if (opts.agentRole === 'primary' && meta.mode === 'goal' && request.projectTools) {
+        meta.toolFilter.enableMCPTools = false
+        meta.toolFilter.enableSubagentTools = false
+        meta.toolFilter.enableComputerTools = false
+      }
       if (meta.toolFilter.enableComputerTools && !isBootstrapTurn && iter === 0) {
         pendingInput = { ...pendingInput, notices: [COMPUTER_HINT, ...pendingInput.notices] }
       }
@@ -2461,14 +2473,23 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         else this.pendingSideCompactionNotes.delete(handle.actorKey)
       }
 
-      const slice = continuity.prepared && !isBootstrapTurn && canContinueGoal(meta) &&
-        pendingInput.results.some(r => r.name === 'read_file' || r.name === 'write_file' || r.name === 'edit_file')
+      const hint = !isBootstrapTurn && continuity.nextStepHint(pendingInput.results)
+      const slice = hint && canContinueGoal(meta) ? hint : undefined
+      // A web request is not a tool execution. Without a fresh distinction
+      // a model can mistake a tool count for an exhausted user budget. This
+      // is presentation only; reserveWebSend remains the authoritative gate.
+      const hints: string[] = []
+      if (slice) hints.push(slice)
+      if (!isBootstrapTurn && opts.agentRole === 'primary' && meta.mode === 'goal' && budget.webSends > 0) {
+        hints.push(`[Desktop budget] ${budget.webSends}/${budget.maxWebSends} web sends used before this request. ` +
+          'This is not a tool-call count or provider quota. Use permitted tools for unfinished work; respect denials.')
+      }
       const outbound = await this.renderOutboundTurn({
         opts,
         meta,
         effort,
         artifactDir,
-        input: slice ? { ...pendingInput, notices: [...pendingInput.notices, GOAL_SLICE] } : pendingInput,
+        input: hints.length ? { ...pendingInput, notices: [...pendingInput.notices, ...hints] } : pendingInput,
         isBootstrapTurn,
         compactionNote
       })
@@ -2476,12 +2497,20 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       // Only negative receipts permit resubmission. An inconclusive login probe isn't a
       // logout: recheck the SAME account, without clicking login or selecting another one.
       const retryPreflight = async (reason: 'pending' | 'busy' | 'offline'): Promise<boolean> => {
-        if (outbound.attachments.length || !canContinueGoal(meta) || !continuity.takePreflight()) return false
+        // A successful local UI check forbids restart and recovery prompts.
+        // It does not forbid waiting for the same account before text was typed.
+        const slot = handle.slotId
+        const login = reason === 'pending' && !!slot && !!meta.resumeChatId
+        const current = () => handle.slotId === slot && !budgetStop(budget) &&
+          (login ? continuity.canCheckLogin && sameActiveGoal(meta) : canContinueGoal(meta))
+        if (outbound.attachments.length || !current() || !continuity.takePreflight(login)) return false
         await this.waitForRetryDelay(handle.abortController.signal, 2)
-        if (!canContinueGoal(meta)) return false
+        if (!current()) return false
         if (reason === 'pending') {
-          const ok = await this.confirmGoalAccount(meta.preferredAccountId!, () => canContinueGoal(meta))
-          if (!ok || !canContinueGoal(meta)) return false
+          if (!continuity.eligible) this.insertSystemNotice(opts.conversationId,
+            '本轮文字尚未发送，正在重新核对原账号。已完成的浏览器操作不会重做。')
+          const ok = await this.confirmGoalAccount(meta.preferredAccountId!, current)
+          if (!ok || !current()) return false
         }
         return true
       }
@@ -2565,7 +2594,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         await this.waitForRetryDelay(handle.abortController.signal)
         if (!canContinueGoal(meta)) return false
         this.insertSystemNotice(opts.conversationId,
-          reason + '。已保留文件进度，按目标续做一次，不重发原文、附件或工具结果。')
+          reason + (continuity.starting ? '。已保留计划，' : '。已保留文件进度，') +
+          '按目标续做一次，不重发原文、附件或工具结果。')
         pendingInput = {
           ...emptyTurnInput(), notices: [continuity.starting ? '[Goal Recovery] ' + FIRST_STEP_NOTE : GOAL_RECOVERY_NOTE]
         }
@@ -2593,9 +2623,37 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
           if (err.code === 'NETWORK_ERROR') {
             const serviceRetry = err.message === GEMINI_PAGE_ERROR &&
               (isGeminiRetryMessage(turn.content) || (!turn.content.trim() && err.retrySuggested === true))
+            // A new goal has no checkpoint and its initial meta has no chat.
+            // Only the exact service retry response on a newly bound project
+            // may get one short follow-up. Never repeat the bootstrap payload.
+            if (serviceRetry && iter === 0 && maxIterations > 1 && isBootstrapTurn &&
+                initialGoal?.mode === 'goal' && !initialGoal.geminiChatId && !opts.restoredGoal &&
+                (request.require || request.browser || request.artifacts?.length || request.commands?.length) &&
+                !meta.toolFilter.enableComputerTools && !turn.blocked && !turn.thinking.trim() &&
+                !turn.liveToolViews.length && !err.unexecutedCalls && !turn.generatedAttachments.length &&
+                !outbound.attachments.length && !pendingInput.results.length && !pendingInput.userMessages.length &&
+                turn.boundChatId && turn.boundAccountId && handle.slotId &&
+                (!meta.preferredAccountId || meta.preferredAccountId === turn.boundAccountId) &&
+                !quotesGeminiRetryMessage(outbound.text)) {
+              const bound = { ...meta, preferredAccountId: turn.boundAccountId, resumeChatId: turn.boundChatId }
+              const slot = handle.slotId
+              const current = () => handle.slotId === slot && !budgetStop(budget) &&
+                !this.pendingLeadCompactions.has(handle.actorKey) && canContinueGoal(bound)
+              if (current() && continuity.takeStartupRecovery()) {
+                await this.waitForRetryDelay(handle.abortController.signal, 2)
+                if (current()) {
+                  this.insertSystemNotice(opts.conversationId,
+                    '网页首轮明确提示可重试，尚未执行工具。仅在原对话请求开始第一步，不重发任务原文。')
+                  pendingInput = { ...emptyTurnInput(), notices: [GOAL_START_NOTE] }
+                  continue
+                }
+              }
+            }
             const interrupted = (err.interrupted || err.recoverable) && !!(turn.thinking.trim() || turn.content.trim())
-            if ((serviceRetry || interrupted) &&
-                await recoverGoal(serviceRetry ? 'Gemini 网页返回生成错误' : 'Gemini 回复中断')) continue
+            const silent = err.confirmedStall === true && err.recoverable && !turn.content && !turn.thinking
+            if ((serviceRetry || interrupted || silent) &&
+                await recoverGoal(serviceRetry ? 'Gemini 网页返回生成错误' :
+                  silent ? '已核对原网页收到消息，本次空转的生成已停止' : 'Gemini 回复中断')) continue
           }
           if (handle.abortController.signal.aborted || this.disposed) break
           if (err.message.startsWith('GEMINI_PAGE_ERROR:')) {
@@ -2798,6 +2856,10 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             break
           }
           consecutiveProtocolRepairs++
+          // This receipt is minted by the parser path only, not inferred from
+          // an error message or an arbitrary tool's response.
+          const dropped = turn.liveToolViews[0]
+          if (dropped?.goalRejectedEdit === 'unresolved_slot') toolProofs.set(dropped.callId, 'dropped-edit')
           this.insertSystemNotice(
             opts.conversationId,
             `${noticeLabel}${this.describeCallErrorsForUser(callErrors)}，已要求模型重新发送（第 ${consecutiveProtocolRepairs} 次）。`
@@ -2826,7 +2888,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         if (emptyReply && !awaitingSmallStep && continuity.starting && canContinueGoal(meta) && iter + 1 < maxIterations) {
           continuity.protect()
           awaitingSmallStep = true
-          this.insertSystemNotice(opts.conversationId, '已读完资料并列出步骤，但网页未返回首个操作。改为一次只做一小步。')
+          this.insertSystemNotice(opts.conversationId, '已检查工作区并列出步骤，但网页未返回首个操作。改为一次只做一小步。')
           pendingInput = { ...emptyTurnInput(), notices: ['[Missing Reply] ' + FIRST_STEP_NOTE] }
           continue
         }
@@ -2839,6 +2901,16 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             : '网页没有返回正文、文件或工具操作。按要求不自动重试，已保留进度，未标为完成。')
           handle.pauseReason = 'incomplete'
           break
+        }
+        // Long chats can lose the original tool definitions. A bounded reminder
+        // carries only the relevant currently exposed built-in signatures. No
+        // model text, shell strings, MCP tools, paths or old arguments are copied.
+        const localSignatures = (names: string[]): string => {
+          const available = this.deps.toolRegistry.getPromptTools(meta.toolFilter)
+            .filter(t => t.source === 'builtin' && names.includes(t.name))
+            .map(t => t.name + '(' + compileJsonSchemaToCompactTs(t.parametersJsonSchema, true) + ')')
+          return available.length ? '\n[Desktop tools] Available via plain ATCP text in this chat, not native web actions. ' +
+            'Wait for results. Current signatures (JSON args): ' + available.join('; ') : ''
         }
         const checkpoint = (notice: string, status?: string): string => {
           if (!emptyReply) {
@@ -2944,7 +3016,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             const reason = waiting ? '验证命令仍在后台运行' : state === 'failing'
               ? '最新检查没有通过' : missing ?? (testsOnly ? '没有改动后通过的测试记录' : '缺少改动后的验证记录')
             const budget = Math.min(2, this.deps.store.getAutoCheckSettings().maxFixRounds)
-            if (!waiting && !suppressEmptyFollowup && evidenceReminders < budget && this.autoChecks.canContinue(id) &&
+            if (!waiting && !request.singleCheck && !suppressEmptyFollowup && evidenceReminders < budget && this.autoChecks.canContinue(id) &&
                 !/[?？]\s*$/.test(turn.content)) {
               evidenceReminders++
               const instruction = missing && !missing.includes('命令')
@@ -2953,7 +3025,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
               pendingInput = {
                 ...emptyTurnInput(),
                 notices: [
-                  checkpoint(`[Completion Check] ${instruction} Never weaken tests, change scope, bypass permissions, or repeat a denied action. If blocked, report the blocker instead of claiming success.`,
+                  checkpoint(`[Completion Check] ${instruction} Never weaken tests, change scope, bypass permissions, or repeat a denied action. If blocked, report the blocker instead of claiming success.` +
+                    localSignatures(missing && !missing.includes('命令') ? ['read_file', 'write_file', 'edit_file'] : ['run_command', 'read_file']),
                     `${reason}，让 Agent 继续处理（${evidenceReminders}/${budget}）。`)
                 ]
               }
@@ -2983,7 +3056,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
             pendingInput = {
               ...emptyTurnInput(),
               notices: [
-                checkpoint(`[Browser Check] No successful record of the requested local UI check after the latest edit. A green test, screenshot or automatic page load alone is not proof. Inspect the current state first. Use browser_navigate on the local project page if not already open since the edit. ${action} Check the returned snapshot against the requested result and fix errors. Use only local test data. Never repeat a completed or denied operation, submit a real transaction, log in or bypass a challenge. If blocked, explain exactly what remains unverified.`,
+                checkpoint(`[Browser Check] No successful record of the requested local UI check after the latest edit. A green test, screenshot or automatic page load alone is not proof. Inspect the current state first. Use browser_navigate on the local project page if not already open since the edit. ${action} Check the returned snapshot against the requested result and fix errors. Use only local test data. Never repeat a completed or denied operation, submit a real transaction, log in or bypass a challenge. If blocked, explain exactly what remains unverified.` +
+                    localSignatures(['browser_navigate', 'browser_fill', 'browser_click', 'browser_press_key']),
                   `${reason}，让 Agent 补验（${browserReminders}/${budget}）。`)
               ]
             }
@@ -3088,7 +3162,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       })
       if (handle.abortController.signal.aborted) break
 
-      verifiedTests = batchOutcome.verifiedTests
+      toolProofs = batchOutcome.toolProofs
       continuity.remember(meta.workspaceRoot, turn.parsedCalls, batchOutcome.formattedResults)
       if (inspectAfterRestart && batchOutcome.formattedResults.some(r => r.ok &&
           ['list_dir', 'read_file', 'grep_search', 'find_by_name'].includes(r.name))) inspectAfterRestart = false
@@ -3147,8 +3221,13 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     let text: string
 
     if (args.isBootstrapTurn) {
-      // Refresh MCP & Customization state on first turn of a remote chat
-      await this.deps.mcpHostManager.refreshConfigs(meta.workspaceRoot)
+      // Omit unrelated extension inventories for an explicitly scoped project.
+      // Keep workspace rules, custom instructions and named local skills intact.
+      const scoped = meta.mode === 'goal' && opts.agentRole === 'primary' &&
+        meta.toolFilter.enableMCPTools === false && meta.toolFilter.enableSubagentTools === false
+      const userQuery = this.resolveBootstrapUserQuery(opts, input)
+      const query = userQuery.toLowerCase()
+      if (!scoped) await this.deps.mcpHostManager.refreshConfigs(meta.workspaceRoot)
       const [rules, skills] = await Promise.all([
         this.deps.customizationLoader.loadRules(meta.workspaceRoot),
         this.deps.customizationLoader.loadSkills(meta.workspaceRoot)
@@ -3162,10 +3241,10 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         workspaceRoot: meta.workspaceRoot,
         artifactDir: args.artifactDir,
         customSystemPrompt: meta.customSystemPrompt,
-        userQuery: this.resolveBootstrapUserQuery(opts, input),
+        userQuery,
         rules,
-        skills,
-        dormantMcpSummary: this.deps.mcpHostManager.getDormantServersPromptSummary(),
+        skills: scoped ? skills.filter(s => s.scope === 'workspace' || query.includes(s.name.toLowerCase())) : skills,
+        dormantMcpSummary: scoped ? '' : this.deps.mcpHostManager.getDormantServersPromptSummary(),
         memoryPrompt: this.deps.memory?.renderPrompt(meta.workspaceRoot),
         ...this.conversationFolders(opts.conversationId)
       })
@@ -3198,6 +3277,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
 
       text = [
         bootstrapHeader,
+        scoped ? '[Project tools] MCP, subagents and desktop control are disabled for this goal. Only use listed tools.' : '',
         toolsBlock,
         compactionPrefix,
         carriedResults,
@@ -3449,6 +3529,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
               message: chunk.message,
               recoverable: chunk.recoverable,
               retrySuggested: chunk.retrySuggested,
+              confirmedStall: chunk.confirmedStall,
               delivered: sawReply ? true : chunk.delivered
             }
             if (chunk.code === 'CAPTCHA_BLOCKED') {
@@ -3540,7 +3621,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
       diagnostics: failed ? [] : diagnostics,
       error,
       blocked,
-      boundChatId: sessionBoundChatId
+      boundChatId: sessionBoundChatId,
+      boundAccountId: sessionBoundChatId ? boundAccountId : undefined
     }
     if (!failed && conflictingIds && !handle.abortController.signal.aborted) {
       // Don't guess which write was intended or execute calls that depend on it.
@@ -3681,6 +3763,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
   ): void {
     const now = new Date().toISOString()
     const parsedIds = new Set(turn.parsedCalls.map((c) => c.callId))
+    const isolated = !parsedIds.size && !turn.liveToolViews.length && diagnostics.length === 1 &&
+      !turn.generatedAttachments.length && !turn.error && !turn.blocked
     let added = false
     for (const d of diagnostics) {
       if (!d.callId || parsedIds.has(d.callId) || turn.liveToolViews.some((v) => v.callId === d.callId)) {
@@ -3692,6 +3776,8 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         argsJson: '{}',
         status: 'error',
         summaryText: '格式错误，未执行',
+        ...(isolated && d.kind === 'unresolved_slot' && d.toolName && GOAL_EDITS.has(d.toolName)
+          ? { goalRejectedEdit: d.kind } : {}),
         outputPreview: d.message,
         startedAt: now,
         completedAt: now
@@ -3789,13 +3875,13 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     toolFilter: ToolFilterOptions
     abortSignal: AbortSignal
   }): Promise<{
-    verifiedTests: Set<string>
+    toolProofs: Map<string, GoalToolProof>
     formattedResults: Array<{ callId: string; name: string; ok: boolean; outputText: string }>
     collectedAttachments: AttachmentPayload[]
     suspendLoop: boolean
   }> {
     const collectedAttachments: AttachmentPayload[] = []
-    const verifiedTests = new Set<string>()
+    const toolProofs = new Map<string, GoalToolProof>()
     let suspendLoop = false
     let wrotePlanAwaitingApproval = false
 
@@ -3983,14 +4069,26 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         const task = this.deps.taskManager.getTask(res.uiMeta.taskId)
         if (task?.sandboxed && !task.isDaemon && task.ownerAgent === opts.agentName &&
             task.conversationId === opts.conversationId && task.status === 'completed' && task.exitCode === 0 &&
-            isPathInside(task.cwd, opts.workspaceRoot) && task.commandLine === call.arguments.CommandLine &&
-            isDirectCheck(task.commandLine) && classifyCommand(task.commandLine) === 'test' &&
-            !reportsEmptyTestRun(task.commandLine, task.recentOutput)) {
-          verifiedTests.add(call.callId)
-          if (opts.agentName === 'primary' && this.deps.store.getConversation(opts.conversationId)?.mode === 'goal' &&
+            isPathInside(task.cwd, opts.workspaceRoot) && task.commandLine === call.arguments.CommandLine) {
+          const check = isDirectCheck(task.commandLine) && classifyCommand(task.commandLine) === 'test' &&
+            !reportsEmptyTestRun(task.commandLine, task.recentOutput)
+          const version = !relative(opts.workspaceRoot, task.cwd)
+            ? nodeVersionReading(task.commandLine, task.recentOutput) : undefined
+          if (check) toolProofs.set(call.callId, 'test')
+          else if (version) toolProofs.set(call.callId, 'node-version')
+          if ((check || version) && opts.agentName === 'primary' &&
+              this.deps.store.getConversation(opts.conversationId)?.mode === 'goal' &&
               this.deps.store.getAutoCheckSettings().autoResumeGoals !== false) {
-            const scope = testScope(opts.workspaceRoot)
-            if (scope) view.goalTest = { taskId: task.taskId, cwd: task.cwd, scope }
+            if (version) view.goalNodeVersion = { taskId: task.taskId, cwd: task.cwd, version }
+            else {
+              const scope = testScope(opts.workspaceRoot)
+              if (scope) {
+                view.goalTest = { taskId: task.taskId, cwd: task.cwd, scope }
+                if (tool.source === 'builtin' && task.commandLine === 'node --test' && !relative(opts.workspaceRoot, task.cwd)) {
+                  this.autoChecks.rememberNodeSuite(opts.conversationId, task.cwd)
+                }
+              }
+            }
           }
         }
       }
@@ -4000,7 +4098,13 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
         this.pageChecks.noteFileChanged(opts.conversationId, changedFile)
       }
       if (res.uiMeta?.browserPage?.url) {
-        this.pageChecks.noteAgentPage(opts.conversationId, res.uiMeta.browserPage.url)
+        const page = res.uiMeta.browserPage
+        this.pageChecks.noteAgentPage(opts.conversationId, page.url)
+        if (tool.source === 'builtin' && res.ok && !page.consoleErrors.length &&
+            localPageScope(opts.workspaceRoot, page.url)) toolProofs.set(call.callId, 'local-page')
+      } else if (tool.source === 'builtin' && res.ok && call.name === 'browser_screenshot' &&
+          res.attachments?.length === 1 && res.attachments[0].mimeType === 'image/png') {
+        toolProofs.set(call.callId, 'capture')
       }
       this.runReports.recordToolResult(opts.conversationId, call.name, call.arguments, res, opts.agentName)
 
@@ -4144,7 +4248,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
     }
 
     return {
-      verifiedTests,
+      toolProofs,
       formattedResults: results.map(({ callId, name, ok, outputText }) => ({
         callId,
         name,
@@ -4331,7 +4435,7 @@ export class AgentOrchestrator implements ISwarmWorkerRunnerDelegate, ISubagentE
   }
 
   private broadcastAccountAndSlotStatus(): void {
-    const accounts = this.deps.store.listAccounts()
+    const accounts = this.deps.listCurrentAccounts?.() ?? this.deps.store.listAccounts()
     const slots = this.deps.transport.listLiveSlots()
     this.deps.emitEvent({
       type: 'accounts:updated',

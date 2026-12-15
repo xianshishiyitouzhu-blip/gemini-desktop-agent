@@ -68,6 +68,18 @@ function newBrowserCheck(required: RunBrowserCheck['required']): RunBrowserCheck
   return { required, met: false, visited: false, clicks: 0, fills: 0 }
 }
 
+/** Use the page the browser actually returned, never the model's requested URL. */
+export function localPageScope(root: string, raw: string): string | undefined {
+  if (!isLocalPageUrl(raw)) return
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'file:') return url.origin
+    if (url.hostname) return
+    const file = fileURLToPath(url)
+    if (isPathInside(file, root)) return file
+  } catch { return }
+}
+
 // A successful screenshot or an automatic reload must not stand in for an
 // interaction that the user explicitly requested. Scope the sequence to one
 // actor and origin (or workspace file). Never keep the actual input values.
@@ -92,17 +104,8 @@ function recordBrowserAction(
     if (input) ledger.formFilled = false
     return
   }
-  if (!isLocalPageUrl(page.url)) return
-  let scope: string
-  try {
-    const url = new URL(page.url)
-    if (url.protocol === 'file:') {
-      if (url.hostname) return
-      const file = fileURLToPath(url)
-      if (!isPathInside(file, ledger.root)) return
-      scope = file
-    } else scope = url.origin
-  } catch { return }
+  const scope = localPageScope(ledger.root, page.url)
+  if (!scope) return
   const key = actor + '\0' + scope
   if (visit) {
     ledger.browserScope = key
@@ -401,6 +404,15 @@ export class RunReporter {
     return stateOf(results)
   }
 
+  private missingCommand(ledger: Ledger, commands: string[]): string | undefined {
+    for (const command of commands) {
+      const matches = (entry: RunReportCommand | RunReportCheck) =>
+        commandKey(entry.command) === commandKey(command) && isDirectCheck(entry.command)
+      const latest = latestChecks(ledger.commands.filter(matches), ledger.checks.filter(matches), false, ledger.edited)
+      if (stateOf(latest) !== 'verified') return '没有指定命令在对应项目中通过的记录'
+    }
+  }
+
   /** Snapshot proof is scoped to this run. A pre-existing or externally changed
    * file cannot satisfy a request just because its name matches. Read only
    * bounded, regular files already written by a tool in the workspace. */
@@ -436,12 +448,7 @@ export class RunReporter {
     }
     if (request.commands?.length) {
       this.refresh(ledger)
-      for (const command of request.commands) {
-        const matches = (entry: RunReportCommand | RunReportCheck) =>
-          commandKey(entry.command) === commandKey(command) && isDirectCheck(entry.command)
-        const latest = latestChecks(ledger.commands.filter(matches), ledger.checks.filter(matches), false, ledger.edited)
-        if (stateOf(latest) !== 'verified') return '没有指定命令在对应项目中通过的记录'
-      }
+      return this.missingCommand(ledger, request.commands)
     }
     return undefined
   }
@@ -565,7 +572,8 @@ export class RunReporter {
   public async finish(
     conversationId: string,
     outcome: RunReportInfo['outcome'],
-    budget?: RunReportInfo['budget']
+    budget?: RunReportInfo['budget'],
+    interruptedRequest?: CompletionRequest
   ): Promise<RunReportInfo | null> {
     const ledger = this.ledgers.get(conversationId)
     if (!ledger) return null
@@ -577,6 +585,17 @@ export class RunReporter {
 
     const files = await this.collectFiles(conversationId, ledger)
     this.refresh(ledger)
+    // A transport failure can skip the final evidence gate. An error-free
+    // browser visit must not stand in for a named or now-stale test.
+    if (outcome !== 'finished' && interruptedRequest && !interruptedRequest.skip && !ledger.missingEvidence) {
+      if (interruptedRequest.commands?.length) {
+        ledger.missingEvidence = this.missingCommand(ledger, interruptedRequest.commands)
+      }
+      if (!ledger.missingEvidence && interruptedRequest.require === 'test' &&
+          stateOf(latestChecks(ledger.commands, ledger.checks, true, ledger.edited)) !== 'verified') {
+        ledger.missingEvidence = '本轮缺少改动后通过的测试记录'
+      }
+    }
     const commands: RunReportCommand[] = ledger.commands.map(({ taskId: _taskId, ...rest }) => rest)
     if (
       files.length === 0 &&

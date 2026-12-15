@@ -44,7 +44,7 @@ const settle = async (): Promise<void> => {
 
 interface TransportInternals {
   navigateViewSafely(view: unknown, url: string): Promise<void>
-  loadAccountDocument(view: unknown, url: string): Promise<boolean>
+  loadAccountDocument(view: unknown, url: string, confirmingChat?: boolean): Promise<boolean>
   ensureViewParkedOffscreen(view: unknown, initial?: {x: number; y: number; width: number; height: number}): void
 }
 
@@ -660,7 +660,7 @@ describe('Gemini web transport: page loads and probes that overlap', () => {
       }
       try {
         const ready = transport.loadAccountDocument(view, home, true)
-        await vi.advanceTimersByTimeAsync(23_500)
+        await vi.advanceTimersByTimeAsync(scenario === 'late-second' ? 61_000 : 23_500)
         wc.emit('dom-ready')
         expect(await ready).toBe(true)
         const result = await transport.readPageLogin({ view }, {}, true)
@@ -679,7 +679,7 @@ describe('Gemini web transport: page loads and probes that overlap', () => {
     }
   )
 
-  it.each(['dom-ready', 'wrong-profile', 'destroyed', 'timeout', 'rejected'] as const)(
+  it.each(['dom-ready', 'wrong-profile', 'destroyed', 'timeout', 'rejected', 'chat-timeout', 'chat-destroyed', 'chat-wrong'] as const)(
     'a fresh login check waits for the right document, not every resource: %s', async scenario => {
       vi.useFakeTimers()
       const bridge = createGeminiBridgeSuite({ mockMode: true })
@@ -688,14 +688,20 @@ describe('Gemini web transport: page loads and probes that overlap', () => {
       let rejectLoad!: (e: Error) => void
       const wc = Object.assign(new EventEmitter(), {
         isDestroyed: () => false,
-        getURL: () => scenario === 'wrong-profile' ? 'https://gemini.google.com/u/0/app' : home,
+        getURL: () => (scenario === 'wrong-profile' || scenario === 'chat-wrong') ? 'https://gemini.google.com/u/0/app' : home,
         loadURL: vi.fn(() => new Promise<void>((_, reject) => { rejectLoad = reject }))
       })
       try {
-        const check = transport.loadAccountDocument({ webContents: wc }, home)
-        if (scenario === 'timeout') await vi.advanceTimersByTimeAsync(20_001)
+        const chat = scenario.startsWith('chat-')
+        const check = transport.loadAccountDocument({ webContents: wc }, home, chat)
+        if (chat) {
+          await vi.advanceTimersByTimeAsync(60_001)
+          expect(wc.listenerCount('dom-ready')).toBe(1)
+        }
+        if (scenario === 'chat-timeout') await vi.advanceTimersByTimeAsync(30_000)
+        else if (scenario === 'timeout') await vi.advanceTimersByTimeAsync(20_001)
         else if (scenario === 'rejected') rejectLoad(new Error('navigation failed'))
-        else wc.emit(scenario === 'destroyed' ? 'destroyed' : 'dom-ready')
+        else wc.emit(scenario.endsWith('destroyed') ? 'destroyed' : 'dom-ready')
         expect(await check).toBe(scenario === 'dom-ready')
         // An image request can still be holding up loadURL after the check concludes.
         rejectLoad(new Error('view closed while assets were loading'))
@@ -804,6 +810,119 @@ describe('Gemini web transport: page loads and probes that overlap', () => {
         if (scenario === 'guest') expect(actions).toHaveLength(1)
         if (scenario === 'ready' || scenario === 'busy') expect(actions).toHaveLength(3)
         if (scenario === 'timeout') expect(actions.length).toBeLessThanOrEqual(10)
+        expect(fresh).not.toHaveBeenCalled()
+      } finally { bridge.dispose(); vi.useRealTimers() }
+    }
+  )
+
+  it.each(['transient', 'network switch', 'redirect', 'subframe', 'cancelled', 'certificate', 'other site',
+    'already loaded', 'already used', 'repeated failure'] as const)(
+    'classifies only a failed initial home navigation for one retry: %s', scenario => {
+      const { bridge, add } = draftPool()
+      const slot = Object.assign(add('first-home', false), { coldProbe: undefined as string | undefined })
+      const wc = new EventEmitter()
+      slot.view.webContents = Object.assign(wc, slot.view.webContents)
+      const target = scenario === 'other site' ? 'https://example.org/' : slot.view.webContents.getURL()
+      const reason = scenario === 'cancelled' ? 'ERR_ABORTED' : scenario === 'certificate' ? 'ERR_CERT_DATE_INVALID'
+        : scenario === 'network switch' ? 'net::ERR_NETWORK_CHANGED' : 'ERR_CONNECTION_RESET'
+      const transport = bridge.transport as unknown as { watchFirstHomeLoad(s: unknown): void }
+      try {
+        transport.watchFirstHomeLoad(slot)
+        if (scenario === 'redirect') wc.emit('did-redirect-navigation', {})
+        if (scenario === 'already loaded') wc.emit('did-finish-load')
+        if (scenario === 'already used') slot.coldProbe = undefined
+        const fail = () => wc.emit('did-fail-load', {}, -1, reason, target, scenario !== 'subframe')
+        fail()
+        if (scenario === 'repeated failure') {
+          expect(slot.coldProbe).toBe('failed')
+          slot.coldProbe = 'cold'
+          fail()
+        }
+        expect(slot.coldProbe === 'failed').toBe(['transient', 'network switch'].includes(scenario))
+        wc.emit('did-finish-load')
+        expect(wc.listenerCount('did-fail-load')).toBe(0)
+      } finally { bridge.dispose() }
+    }
+  )
+
+  it.each(['compact', 'no evidence', 'guest', 'captcha', 'no challenge result', 'already visible', 'mounted', 'leased',
+    'different page', 'previously used', 'draft', 'no longer pending', 'dispose'] as const)(
+    'keeps a cold probe offscreen while waiting for the first paint: %s', async scenario => {
+      vi.useFakeTimers()
+      const { bridge, internals, add, fresh } = draftPool()
+      const slot = add('cold-home', false)
+      const url = slot.view.webContents.getURL()
+      const home = scenario === 'different page' ? url + '/feedbeef' : url
+      slot.view.webContents.getURL = () => home
+      const bounds = { x: scenario === 'already visible' ? -20 : -24000, y: 0, width: 440, height: 760 }
+      const request = vi.fn()
+      Object.assign(internals, { parkedRenderer: { afterColdHomeProbe: request } })
+      Object.assign(slot.view, { getBounds: () => bounds })
+      Object.assign(slot, {
+        ownerAgentId: 'probe', conversationId: 'probe_' + slot.accountId,
+        coldProbe: scenario === 'previously used' ? undefined : 'cold', draftParked: scenario === 'draft'
+      })
+      if (scenario === 'mounted') Object.assign(internals, { mountedDrawerSlotId: slot.slotId })
+      if (scenario === 'leased') slot.leaseOwner = 'pending'
+      const actions: string[] = []
+      internals.sendPreloadCommand = async (_, req) => {
+        actions.push(req.action)
+        if (req.action === 'check_captcha') {
+          if (scenario === 'no longer pending') bridge.accountPool.reportCaptcha(slot.accountId)
+          if (scenario === 'dispose') bridge.dispose()
+          return scenario === 'no challenge result' ? { ok: false } : { ok: true, captcha: { detected: scenario === 'captcha' } }
+        }
+        return { ok: true, auth: { url: home, hasComposer: true, signedOut: scenario === 'guest',
+          framePending: true, authenticated: scenario === 'compact' && request.mock.calls.length > 0 } }
+      }
+      try {
+        const result = bridge.transport.confirmGoalAccount(slot.accountId, () => true)
+        await vi.advanceTimersByTimeAsync(185_000)
+        const shouldChange = scenario === 'compact' || scenario === 'no evidence'
+        expect(request).toHaveBeenCalledTimes(shouldChange ? 1 : 0)
+        if (shouldChange) expect(bounds.x + bounds.width).toBeLessThan(0)
+        expect(await result).toBe(scenario === 'compact')
+        expect(actions.every(a => a === 'probe_auth' || a === 'check_captcha')).toBe(true)
+        expect(fresh).not.toHaveBeenCalled()
+      } finally { bridge.dispose(); vi.useRealTimers() }
+    }
+  )
+
+  it.each(['success', 'still failed', 'interactive', 'loading', 'other url', 'mounted', 'not idle', 'draft', 'switched',
+    'cancelled', 'captcha', 'replaced'] as const)(
+    'only reopens a confirmed failed cold start for the original goal once: %s', async scenario => {
+      vi.useFakeTimers()
+      const { bridge, internals, add, fresh } = draftPool()
+      const slot = add('failed-probe', false)
+      const home = slot.view.webContents.getURL()
+      let url = scenario === 'other url' ? 'https://accounts.google.com/' : 'data:text/html,'
+      slot.view.webContents.getURL = () => url
+      Object.assign(slot.view.webContents, { isLoadingMainFrame: () => scenario === 'loading' })
+      Object.assign(slot.view, { getBounds: () => ({ x: -24000, y: 0, width: 440, height: 760 }) })
+      Object.assign(slot, {
+        ownerAgentId: 'probe', conversationId: 'probe_' + slot.accountId, coldProbe: scenario === 'interactive' ? undefined : 'failed',
+        draftParked: scenario === 'draft', busy: scenario === 'not idle'
+      })
+      if (scenario === 'mounted') Object.assign(internals, { mountedDrawerSlotId: slot.slotId })
+      const reload = vi.fn(async (v: unknown, address: string) => {
+        if (scenario === 'success' && v === slot.view && address === home) url = home
+        return url === home
+      })
+      Object.assign(internals, { loadAccountDocument: reload })
+      internals.sendPreloadCommand = async (_, req) => ({ ok: req.action === 'probe_auth', auth: {
+        authenticated: url === home, hasComposer: true, signedOut: false, url } })
+      let current = true
+      try {
+        if (scenario === 'switched') bridge.accountPool.updateAccountAuth(slot.accountId, true, 'a@example.test')
+        const result = bridge.transport.confirmGoalAccount(slot.accountId, () => current)
+        await vi.advanceTimersByTimeAsync(300)
+        if (scenario === 'cancelled') current = false
+        if (scenario === 'switched') bridge.accountPool.updateAccountAuth(slot.accountId, true, 'b@example.test')
+        if (scenario === 'captcha') bridge.accountPool.reportCaptcha(slot.accountId)
+        if (scenario === 'replaced') Object.assign(slot, { coldProbe: undefined, ownerAgentId: 'primary' })
+        await vi.advanceTimersByTimeAsync(205_000)
+        expect(reload).toHaveBeenCalledTimes(['success','still failed'].includes(scenario) ? 1 : 0)
+        expect(await result).toBe(scenario === 'success')
         expect(fresh).not.toHaveBeenCalled()
       } finally { bridge.dispose(); vi.useRealTimers() }
     }
@@ -1079,6 +1198,30 @@ describe('parked renderer bootstrap', () => {
     })
     return { go, loadURL, capturePage, view, surface, probe, renderer }
   }
+
+  it.each(['stalled home', 'already painted', 'bound chat', 'unprepared', 'visible', 'sign-out', 'already signed in',
+    'no response', 'destroyed', 'url changed', 'capture busy'] as const)(
+    'requests no page pixels for a cold account probe and never treats paint as proof: %s', async scenario => {
+      const { go, loadURL, capturePage, view, surface, probe, renderer } = make()
+      const address = scenario === 'bound chat' ? chat : home
+      const result = probe(address)
+      result.auth.authenticated = scenario === 'already signed in'
+      result.auth.signedOut = scenario === 'sign-out'
+      if (scenario === 'already painted') result.auth.framePending = false
+      if (scenario === 'no response') result.ok = false
+      if (scenario !== 'unprepared') await renderer.prepare(view)
+      go(scenario === 'url changed' ? chat : address)
+      if (scenario === 'visible') surface.getBounds.mockReturnValue({ x: 0, y: 0, width: 1280, height: 840 })
+      if (scenario === 'destroyed') surface.webContents.isDestroyed.mockReturnValue(true)
+      if (scenario === 'capture busy') surface.webContents.isBeingCaptured.mockReturnValue(true)
+      const initial = JSON.stringify(result)
+      await Promise.all([renderer.afterColdHomeProbe(view, result), renderer.afterColdHomeProbe(view, result)])
+      expect(capturePage.mock.calls).toEqual(scenario === 'stalled home'
+        ? [[{ x: -8192, y: -8192, width: 1, height: 1 }, { stayHidden: true }]] : [])
+      expect(JSON.stringify(result)).toEqual(initial)
+      expect(loadURL.mock.calls.length).toBe(scenario === 'unprepared' ? 0 : 1)
+    }
+  )
 
   it.each([home, chat])('primes only empty parked views and requests no page pixels, once: %s', async address => {
     const { go, view, loadURL, capturePage, renderer, probe } = make()
